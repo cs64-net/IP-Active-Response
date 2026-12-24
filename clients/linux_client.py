@@ -5,7 +5,10 @@ Uses paramiko to execute null route commands on remote Linux hosts.
 
 import io
 import logging
+import shlex
 import paramiko
+
+from clients.net_security import apply_host_key_policy
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +22,8 @@ class LinuxClientError(Exception):
 
 class LinuxClient:
     """Client for managing IP blocks on Linux devices via SSH."""
+
+    verify_identity = False  # set per device
 
     def __init__(self, host: str, port: int, username: str,
                  password: str = None, key_path: str = None,
@@ -52,7 +57,7 @@ class LinuxClient:
             LinuxClientError: If connection fails.
         """
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        apply_host_key_policy(client, self.verify_identity)
         connect_kwargs = {
             "hostname": self.host,
             "port": self.port,
@@ -93,7 +98,7 @@ class LinuxClient:
         Returns:
             Tuple of (exit_status, stdout_text, stderr_text).
         """
-        if self.sudo_password:
+        if self.sudo_password and self.username != "root":
             full_cmd = f"sudo -S {cmd}"
             stdin, stdout, stderr = client.exec_command(full_cmd)
             stdin.write(self.sudo_password + "\n")
@@ -138,9 +143,17 @@ class LinuxClient:
         cmds = []
         for ip in ips:
             prefix = "ip -6" if self._is_ipv6(ip) else "ip"
-            cmds.append(f"{prefix} route {action} blackhole {ip}")
+            target = shlex.quote(ip)
+            if action == "add":
+                step = f"{prefix} route replace blackhole {target}"
+            else:
+                # Already absent counts as removed
+                step = (f"{{ {prefix} route del blackhole {target} || "
+                        f"{{ routes=$({prefix} route show {target}) && "
+                        f"case $routes in *blackhole*) false;; esac; }}; }}")
+            cmds.append(f"{step} && echo OK {target}")
         inner = " ; ".join(cmds)
-        return f"bash -c '{inner}'"
+        return f"bash -c {shlex.quote(inner)}"
 
     def _route_exists(self, client: paramiko.SSHClient, ip_address: str) -> bool:
         """Check if a blackhole route already exists for the given IP.
@@ -268,20 +281,15 @@ class LinuxClient:
                     batch = ip_addresses[i:i + BATCH_SIZE]
                     batch_cmd = self._build_batch_cmd(batch, "add")
                     try:
-                        _, _, err_output = self._run_cmd(client, batch_cmd)
-                        err_lines = [l for l in err_output.splitlines() if l.strip()] if err_output else []
-                        failed_ips = set()
-                        for line in err_lines:
-                            if "File exists" in line:
-                                continue
-                            for ip in batch:
-                                if ip in line:
-                                    failed_ips.add(ip)
-                                    results["failed"].append({"ip": ip, "error": line.strip()})
-                                    break
+                        _, out_text, err_output = self._run_cmd(client, batch_cmd)
+                        done = {line[3:].strip() for line in out_text.splitlines()
+                                if line.startswith("OK ")}
                         for ip in batch:
-                            if ip not in failed_ips:
+                            if ip in done:
                                 results["success"].append(ip)
+                            else:
+                                error = err_output.strip()[-300:] or "Command did not confirm"
+                                results["failed"].append({"ip": ip, "error": error})
                     except Exception as e:
                         for ip in batch:
                             results["failed"].append({"ip": ip, "error": str(e)})
@@ -322,20 +330,15 @@ class LinuxClient:
                     batch = ip_addresses[i:i + BATCH_SIZE]
                     batch_cmd = self._build_batch_cmd(batch, "del")
                     try:
-                        _, _, err_output = self._run_cmd(client, batch_cmd)
-                        err_lines = [l for l in err_output.splitlines() if l.strip()] if err_output else []
-                        failed_ips = set()
-                        for line in err_lines:
-                            if "No such process" in line:
-                                continue
-                            for ip in batch:
-                                if ip in line:
-                                    failed_ips.add(ip)
-                                    results["failed"].append({"ip": ip, "error": line.strip()})
-                                    break
+                        _, out_text, err_output = self._run_cmd(client, batch_cmd)
+                        done = {line[3:].strip() for line in out_text.splitlines()
+                                if line.startswith("OK ")}
                         for ip in batch:
-                            if ip not in failed_ips:
+                            if ip in done:
                                 results["success"].append(ip)
+                            else:
+                                error = err_output.strip()[-300:] or "Command did not confirm"
+                                results["failed"].append({"ip": ip, "error": error})
                     except Exception as e:
                         for ip in batch:
                             results["failed"].append({"ip": ip, "error": str(e)})

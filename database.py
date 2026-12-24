@@ -1,5 +1,7 @@
 """SQLite database initialization and connection helpers for SOC IP Blocker."""
 
+import logging
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -540,13 +542,26 @@ def init_db(db_path=None):
                 ALTER TABLE push_statuses_new RENAME TO push_statuses;
             """)
 
+        # Remove entries stored before validation rejected zone IDs and /0
+        unsafe = "ip_address LIKE '%!%%' ESCAPE '!' OR ip_address LIKE '%/0'"
+        for table in ("block_entries", "feed_entries", "dns_resolved_ips", "honeypot_block_entries"):
+            for row in conn.execute(f"SELECT ip_address FROM {table} WHERE {unsafe}").fetchall():
+                logging.getLogger(__name__).warning("Removing unsafe entry from %s: %r", table, row[0])
+            conn.execute(f"DELETE FROM {table} WHERE {unsafe}")
+        conn.execute("DELETE FROM operation_queue WHERE instr(ip_addresses, '%') > 0")
+
+        # Per-device TLS certificate verification (opt-in)
+        cursor = conn.execute("PRAGMA table_info(managed_devices)")
+        if "verify_identity" not in {row[1] for row in cursor.fetchall()}:
+            conn.execute("ALTER TABLE managed_devices ADD COLUMN verify_identity INTEGER DEFAULT 0")
+
         # Seed default admin user if not exists
         existing = conn.execute(
             "SELECT id FROM users WHERE username = ?",
             (Config.DEFAULT_ADMIN_USER,),
         ).fetchone()
         if existing is None:
-            password_hash = generate_password_hash(Config.DEFAULT_ADMIN_PASSWORD, method="pbkdf2:sha256")
+            password_hash = generate_password_hash(os.environ.get("ADMIN_PASSWORD") or Config.DEFAULT_ADMIN_PASSWORD, method="pbkdf2:sha256")
             conn.execute(
                 "INSERT INTO users (username, password_hash) VALUES (?, ?)",
                 (Config.DEFAULT_ADMIN_USER, password_hash),

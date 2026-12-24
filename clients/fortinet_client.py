@@ -11,6 +11,8 @@ import logging
 import time
 
 import paramiko
+
+from clients.net_security import apply_host_key_policy
 import requests
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,8 @@ class FortinetClient:
     Address objects are named with a ``SOC_`` prefix (e.g. ``SOC_10.0.0.1``)
     so they can be identified and cleaned up by the SOC IP Blocker.
     """
+
+    verify_identity = False  # set per device
 
     def __init__(self, host: str, port: int = 22, username: str = "",
                  password: str = "",
@@ -115,7 +119,7 @@ class FortinetClient:
             FortinetError: If the SSH connection fails.
         """
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        apply_host_key_policy(client, self.verify_identity)
         try:
             client.connect(
                 hostname=self.host,
@@ -224,7 +228,7 @@ class FortinetClient:
             "subnet": subnet,
         }
         resp = requests.post(
-            url, json=payload, headers=self._api_headers(), verify=False, timeout=30,
+            url, json=payload, headers=self._api_headers(), verify=self.verify_identity, timeout=30,
         )
         if resp.status_code in (200, 201):
             return True
@@ -253,7 +257,7 @@ class FortinetClient:
 
         # Fetch current members
         get_resp = requests.get(
-            url, headers=self._api_headers(), verify=False, timeout=30,
+            url, headers=self._api_headers(), verify=self.verify_identity, timeout=30,
         )
         if get_resp.status_code == 200:
             data = get_resp.json()
@@ -274,7 +278,7 @@ class FortinetClient:
             url,
             json={"member": member_payload},
             headers=self._api_headers(),
-            verify=False,
+            verify=self.verify_identity,
             timeout=30,
         )
         if resp.status_code not in (200, 201):
@@ -299,7 +303,7 @@ class FortinetClient:
         url = f"{self._api_base_url()}/api/v2/cmdb/firewall/addrgrp/{group_name}"
 
         get_resp = requests.get(
-            url, headers=self._api_headers(), verify=False, timeout=30,
+            url, headers=self._api_headers(), verify=self.verify_identity, timeout=30,
         )
         if get_resp.status_code == 200:
             data = get_resp.json()
@@ -325,7 +329,7 @@ class FortinetClient:
             url,
             json={"member": member_payload},
             headers=self._api_headers(),
-            verify=False,
+            verify=self.verify_identity,
             timeout=30,
         )
         if resp.status_code not in (200, 201):
@@ -348,7 +352,7 @@ class FortinetClient:
         obj_name = self._address_object_name(ip)
         url = f"{self._api_base_url()}/api/v2/cmdb/firewall/address/{obj_name}"
         resp = requests.delete(
-            url, headers=self._api_headers(), verify=False, timeout=30,
+            url, headers=self._api_headers(), verify=self.verify_identity, timeout=30,
         )
         if resp.status_code in (200, 204):
             return True
@@ -698,7 +702,7 @@ class FortinetClient:
         try:
             url = f"{self._api_base_url()}/api/v2/cmdb/system/status"
             resp = requests.get(
-                url, headers=self._api_headers(), verify=False, timeout=10,
+                url, headers=self._api_headers(), verify=self.verify_identity, timeout=10,
             )
             return resp.status_code == 200
         except Exception:

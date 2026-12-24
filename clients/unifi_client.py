@@ -35,6 +35,8 @@ class UniFiClient:
     the Network List in their firewall rules or ZBFW zone policies.
     """
 
+    verify_identity = False  # set per device
+
     def __init__(self, host: str, api_port: int, username: str,
                  password: str,
                  network_list_name: str = "SOC_BLOCKLIST"):
@@ -117,7 +119,7 @@ class UniFiClient:
         """
         try:
             self.session = requests.Session()
-            self.session.verify = False  # self-signed certs
+            self.session.verify = self.verify_identity
 
             login_url = f"{self.base_url}/api/auth/login"
             resp = self.session.post(

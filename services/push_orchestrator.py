@@ -31,7 +31,7 @@ def _create_pfsense_client(device: dict):
         host=device["hostname"],
         username=device["web_username"],
         password=device["web_password"],
-        verify_ssl=False,
+        verify_ssl=bool(device.get("verify_identity")),
         block_method=device.get("block_method", "null_route"),
     )
 
@@ -227,6 +227,15 @@ def _create_checkpoint_client(device: dict):
 
 
 
+def _with_tls_setting(factory):
+    """Apply the device's certificate verification setting to its client."""
+    def build(device: dict):
+        client = factory(device)
+        client.verify_identity = client.verify_ssl = bool(device.get("verify_identity"))
+        return client
+    return build
+
+
 # Registry mapping device_type strings to client factory functions.
 # To add a new vendor: create a client in clients/, add a factory here.
 CLIENT_REGISTRY = {
@@ -245,6 +254,7 @@ CLIENT_REGISTRY = {
     "juniper_mx": _create_juniper_mx_client,
     "checkpoint": _create_checkpoint_client,
 }
+CLIENT_REGISTRY = {name: _with_tls_setting(f) for name, f in CLIENT_REGISTRY.items()}
 
 # Maximum IPs to send per add_rules_bulk / remove_rules_bulk call.
 # Cloud providers have hard capacity limits; sending more than the limit
@@ -804,10 +814,10 @@ class PushOrchestrator:
                 try:
                     from clients.pfsense_client import PfSenseClient
                     client = PfSenseClient(
+                        verify_ssl=bool(device.get("verify_identity")),
                         host=device["hostname"],
                         username=device.get("web_username", ""),
                         password=device.get("web_password", ""),
-                        verify_ssl=False,
                         block_method=block_method,
                     )
                     client.remove_floating_rules(PFSENSE_ALIAS_NAME)

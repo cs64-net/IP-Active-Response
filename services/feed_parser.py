@@ -14,6 +14,8 @@ import time
 import requests
 
 from services.blocklist_service import BlocklistService
+from services.ip_validation import parse_network
+from services.url_guard import safe_get
 from services.feed_types import FeedFetchError, FeedParseResult
 
 
@@ -48,7 +50,7 @@ class FeedParser:
         bust_url = f"{url}{separator}_cb={int(time.time())}"
 
         try:
-            response = requests.get(bust_url, headers=headers, timeout=self.timeout)
+            response = safe_get(bust_url, headers=headers, timeout=self.timeout)
             response.raise_for_status()
         except requests.exceptions.Timeout:
             self.logger.error("Timeout fetching feed from %s", url)
@@ -69,6 +71,9 @@ class FeedParser:
         except requests.exceptions.RequestException as exc:
             self.logger.error("Error fetching feed from %s: %s", url, exc)
             raise FeedFetchError(f"Error fetching {url}: {exc}")
+        except ValueError as exc:
+            self.logger.error("Refused to fetch feed %s: %s", url, exc)
+            raise FeedFetchError(f"Refused to fetch {url}: {exc}")
 
         content = response.text
         if not content or not content.strip():
@@ -141,7 +146,7 @@ class FeedParser:
 
             # Validate and normalize as IP network
             try:
-                network = ipaddress.ip_network(cidr_value, strict=False)
+                network = parse_network(cidr_value)
                 normalized = str(network)
                 ip_set.add(normalized)
                 valid_count += 1

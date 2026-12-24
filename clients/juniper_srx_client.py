@@ -13,6 +13,8 @@ import time
 
 import paramiko
 
+from clients.net_security import apply_host_key_policy
+
 from clients.base_client import BaseDeviceClient
 
 logger = logging.getLogger(__name__)
@@ -49,6 +51,8 @@ class JuniperSrxClient(BaseDeviceClient):
     ``MAX_ADDRESS_SET_ENTRIES`` (7,500), entries are split across
     multiple address-sets with numeric suffixes.
     """
+
+    verify_identity = False  # set per device
 
     def __init__(self, host: str, port: int, username: str,
                  password: str,
@@ -135,7 +139,7 @@ class JuniperSrxClient(BaseDeviceClient):
             JuniperSrxError: If the SSH connection fails.
         """
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        apply_host_key_policy(client, self.verify_identity)
         try:
             client.connect(
                 hostname=self.host,
@@ -567,7 +571,7 @@ class JuniperSrxClient(BaseDeviceClient):
         """
         try:
             ssh_client = paramiko.SSHClient()
-            ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            apply_host_key_policy(ssh_client, self.verify_identity)
             ssh_client.connect(
                 hostname=self.host,
                 port=self.port,

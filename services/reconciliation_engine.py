@@ -58,12 +58,14 @@ class ReconciliationEngine:
                 key_content=device.get("ssh_key"),
                 sudo_password=device.get("sudo_password"),
             )
+            client.verify_identity = bool(device.get("verify_identity"))
             return client.get_blackhole_routes()
 
         elif device_type == "pfsense" and block_method == "null_route":
             from clients.pfsense_client import PfSenseClient
 
             client = PfSenseClient(
+                verify_ssl=bool(device.get("verify_identity")),
                 host=device["hostname"],
                 username=device.get("web_username", ""),
                 password=device.get("web_password", ""),
@@ -74,6 +76,7 @@ class ReconciliationEngine:
             from clients.pfsense_client import PfSenseClient
 
             client = PfSenseClient(
+                verify_ssl=bool(device.get("verify_identity")),
                 host=device["hostname"],
                 username=device.get("web_username", ""),
                 password=device.get("web_password", ""),

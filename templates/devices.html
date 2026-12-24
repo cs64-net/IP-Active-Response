@@ -1193,7 +1193,7 @@
                         <label class="form-label small fw-semibold">SSH Key (paste private key)</label>
                         <textarea class="form-control" name="ssh_key" rows="6"
                                   style="font-family:'Courier New',Courier,monospace;font-size:0.8rem"
-                                  placeholder="Paste SSH private key content">{{ device.ssh_key or '' }}</textarea>
+                                  placeholder="Leave blank to keep the current key"></textarea>
                     </div>
                     <div class="mb-3">
                         <label class="form-label small fw-semibold">SSH Key Path</label>
@@ -1205,7 +1205,14 @@
                     </div>
                     {% endif %}
                 </div>
-                <div class="modal-footer border-top border-opacity-10">
+                {% if device.device_type in ('pfsense', 'linux', 'cisco_ios', 'cisco_asa', 'fortinet', 'palo_alto', 'unifi', 'checkpoint', 'juniper_srx', 'juniper_mx') %}
+                    <div class="form-check mx-3 mb-3">
+                        <input type="hidden" name="verify_identity_present" value="1">
+                        <input class="form-check-input" type="checkbox" name="verify_identity" value="1" id="verify-tls-{{ device.id }}" {{ 'checked' if device.verify_identity }}>
+                        <label class="form-check-label small" for="verify-tls-{{ device.id }}">Verify device identity (trusted TLS certificate, pinned SSH host key). Leave off for self-signed devices.</label>
+                    </div>
+                    {% endif %}
+                    <div class="modal-footer border-top border-opacity-10">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
                     <button type="submit" class="btn btn-primary save-device-btn" data-device-id="{{ device.id }}">
                         <i class="bi bi-check-lg me-1"></i>Save Changes
@@ -1567,7 +1574,7 @@
         .then(function(data) {
             spinner.style.display = 'none';
             if (data.success) {
-                text.innerHTML = '<i class="bi bi-check-circle-fill text-success me-2"></i>' + data.message;
+                text.innerHTML = '<i class="bi bi-check-circle-fill text-success me-2"></i>' + esc(data.message);
                 setupOpts.style.display = '';
                 finishBtn.disabled = false;
                 if (wizDeviceType === 'pfsense' && document.getElementById('wiz-pf-block-method').value === 'floating_rule') {
@@ -1576,7 +1583,7 @@
                     floatingOpt.style.display = 'none';
                 }
             } else {
-                text.innerHTML = '<i class="bi bi-x-circle-fill text-danger me-2"></i>' + data.message;
+                text.innerHTML = '<i class="bi bi-x-circle-fill text-danger me-2"></i>' + esc(data.message);
                 setupOpts.style.display = '';
                 finishBtn.disabled = true;
             }
@@ -1632,7 +1639,7 @@
         .then(function(resp) { return resp.json(); })
         .then(function(data) {
             if (!data.success) {
-                resultDiv.innerHTML = '<div class="text-danger">' + data.message + '</div>';
+                resultDiv.innerHTML = '<div class="text-danger">' + esc(data.message) + '</div>';
                 finishBtn.disabled = false;
                 finishBtn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Save Device';
                 return;
@@ -1665,10 +1672,10 @@
                 if (setupData.steps) {
                     setupData.steps.forEach(function(s) {
                         var icon = s.success ? '<i class="bi bi-check-circle-fill text-success me-2"></i>' : '<i class="bi bi-x-circle-fill text-danger me-2"></i>';
-                        html += '<div class="mb-1">' + icon + '<strong>' + s.step + ':</strong> ' + s.message + '</div>';
+                        html += '<div class="mb-1">' + icon + '<strong>' + esc(s.step) + ':</strong> ' + esc(s.message) + '</div>';
                     });
                 }
-                html += '<div class="mt-2 text-' + (setupData.success ? 'success' : 'warning') + '">' + setupData.message + '</div>';
+                html += '<div class="mt-2 text-' + (setupData.success ? 'success' : 'warning') + '">' + esc(setupData.message) + '</div>';
                 resultDiv.innerHTML = html;
                 finishBtn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Done';
                 finishBtn.disabled = false;
@@ -1818,9 +1825,9 @@
             .then(function(resp) { return resp.json(); })
             .then(function(data) {
                 if (data.success) {
-                    resultArea.innerHTML = '<div class="small text-success"><i class="bi bi-check-circle-fill me-1"></i>' + data.message + '</div>';
+                    resultArea.innerHTML = '<div class="small text-success"><i class="bi bi-check-circle-fill me-1"></i>' + esc(data.message) + '</div>';
                 } else {
-                    resultArea.innerHTML = '<div class="small text-danger"><i class="bi bi-x-circle-fill me-1"></i>' + data.message + '</div>';
+                    resultArea.innerHTML = '<div class="small text-danger"><i class="bi bi-x-circle-fill me-1"></i>' + esc(data.message) + '</div>';
                 }
                 // Update the status badge on the card
                 var card = document.querySelector('.device-card[data-device-id="' + deviceId + '"]');
@@ -1867,9 +1874,9 @@
             .then(function(resp) { return resp.json(); })
             .then(function(data) {
                 if (data.success) {
-                    resultArea.innerHTML = '<div class="small text-success"><i class="bi bi-check-circle-fill me-1"></i>' + data.message + '</div>';
+                    resultArea.innerHTML = '<div class="small text-success"><i class="bi bi-check-circle-fill me-1"></i>' + esc(data.message) + '</div>';
                 } else {
-                    resultArea.innerHTML = '<div class="small text-danger"><i class="bi bi-x-circle-fill me-1"></i>' + data.message + '</div>';
+                    resultArea.innerHTML = '<div class="small text-danger"><i class="bi bi-x-circle-fill me-1"></i>' + esc(data.message) + '</div>';
                 }
                 btn.disabled = false;
                 btn.innerHTML = originalHtml;
@@ -1913,9 +1920,9 @@
                 .then(function(testData) {
                     var messages = [];
                     if (testData.success) {
-                        messages.push('<span class="text-success"><i class="bi bi-check-circle-fill me-1"></i>Test: ' + testData.message + '</span>');
+                        messages.push('<span class="text-success"><i class="bi bi-check-circle-fill me-1"></i>Test: ' + esc(testData.message) + '</span>');
                     } else {
-                        messages.push('<span class="text-danger"><i class="bi bi-x-circle-fill me-1"></i>Test: ' + testData.message + '</span>');
+                        messages.push('<span class="text-danger"><i class="bi bi-x-circle-fill me-1"></i>Test: ' + esc(testData.message) + '</span>');
                     }
                     // Update status badge
                     var badge = card.querySelector('.device-status');
@@ -1937,9 +1944,9 @@
                     .then(function(resp) { return resp.json(); })
                     .then(function(syncData) {
                         if (syncData.success) {
-                            messages.push('<span class="text-success"><i class="bi bi-check-circle-fill me-1"></i>Sync: ' + syncData.message + '</span>');
+                            messages.push('<span class="text-success"><i class="bi bi-check-circle-fill me-1"></i>Sync: ' + esc(syncData.message) + '</span>');
                         } else {
-                            messages.push('<span class="text-danger"><i class="bi bi-x-circle-fill me-1"></i>Sync: ' + syncData.message + '</span>');
+                            messages.push('<span class="text-danger"><i class="bi bi-x-circle-fill me-1"></i>Sync: ' + esc(syncData.message) + '</span>');
                         }
                         resultArea.innerHTML = '<div class="small">' + messages.join('<br>') + '</div>';
                     })
@@ -1986,10 +1993,10 @@
             .then(function(resp) { return resp.json(); })
             .then(function(data) {
                 if (data.success) {
-                    resultDiv.innerHTML = '<div class="text-success small"><i class="bi bi-check-circle me-1"></i>' + data.message + '</div>';
+                    resultDiv.innerHTML = '<div class="text-success small"><i class="bi bi-check-circle me-1"></i>' + esc(data.message) + '</div>';
                     setTimeout(function() { location.reload(); }, 1500);
                 } else {
-                    resultDiv.innerHTML = '<div class="text-danger small"><i class="bi bi-x-circle me-1"></i>' + data.message + '</div>';
+                    resultDiv.innerHTML = '<div class="text-danger small"><i class="bi bi-x-circle me-1"></i>' + esc(data.message) + '</div>';
                     btn.disabled = false;
                     btn.innerHTML = '<i class="bi bi-trash me-1"></i>Remove';
                 }

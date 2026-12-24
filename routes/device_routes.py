@@ -406,6 +406,9 @@ def edit_device(device_id):
     if api_port_val:
         fields["api_port"] = int(api_port_val)
 
+    if request.form.get("verify_identity_present"):
+        fields["verify_identity"] = 1 if request.form.get("verify_identity") else 0
+
     try:
         dm.update_device(device_id, **fields)
         flash("Device updated successfully.")

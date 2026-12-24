@@ -94,3 +94,14 @@ Runs on `http://localhost:5000` with debug mode.
 ---
 
 <p align="center"><strong>Lab Edition</strong> — Not for commercial use.<br>
+
+## Security settings and upgrade notes
+
+- **Default password:** `admin`/`admin` must be changed before anything else can be done. Set `ADMIN_PASSWORD` to seed a different one on a new install.
+- **Secret key:** if `SECRET_KEY` is not set, a random key is generated and stored next to the database.
+- **HTTPS:** set `SESSION_COOKIE_SECURE=1` when the app is served over HTTPS.
+- **Device identity checks:** off by default, so self-signed certificates and changed SSH host keys are accepted. Tick "Verify device identity" on a device to require a trusted certificate and to pin its SSH host key (stored in `known_hosts` next to the database).
+- **Old SSH devices:** Paramiko 5 no longer supports SHA-1 (`ssh-rsa` host keys or SHA-1 key exchange).
+- **Not covered:** device credentials are stored unencrypted in the database, and all users have full rights. Restrict access to the data volume and to the web interface.
+
+Run the tests with `pip install -r requirements-dev.txt` and `pytest tests`.

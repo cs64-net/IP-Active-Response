@@ -10,6 +10,8 @@ import time
 
 import paramiko
 
+from clients.net_security import apply_host_key_policy
+
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 200
@@ -29,6 +31,8 @@ class CiscoIOSClient:
     deny entries for blocked IPs. The administrator must manually apply
     the ACL to an interface or policy.
     """
+
+    verify_identity = False  # set per device
 
     def __init__(self, host: str, port: int, username: str,
                  password: str, enable_password: str,
@@ -125,7 +129,7 @@ class CiscoIOSClient:
             CiscoIOSError: If connection or enable mode fails.
         """
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        apply_host_key_policy(client, self.verify_identity)
         try:
             client.connect(
                 hostname=self.host,

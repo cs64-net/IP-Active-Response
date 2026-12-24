@@ -127,14 +127,23 @@ def _download_debs(dest_dir: str) -> None:
     """
     os.makedirs(dest_dir, exist_ok=True)
 
+    apt = ["apt-get"]
+    apt_tmp = None
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        apt_tmp = tempfile.mkdtemp(prefix="apt_state_")
+        for sub_dir in ("lists/partial", "cache/archives/partial"):
+            os.makedirs(os.path.join(apt_tmp, sub_dir))
+        apt += ["-o", f"Dir::State::Lists={apt_tmp}/lists",
+                "-o", f"Dir::Cache={apt_tmp}/cache"]
+
     # Make sure the apt cache is up-to-date
-    subprocess.run(["apt-get", "update", "-qq"], check=False,
+    subprocess.run([*apt, "update", "-qq"], check=False,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     downloaded = 0
     for pkg in REQUIRED_DEB_PACKAGES:
         result = subprocess.run(
-            ["apt-get", "download", pkg], cwd=dest_dir,
+            [*apt, "download", pkg], cwd=dest_dir,
             check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         if result.returncode == 0:
@@ -142,6 +151,9 @@ def _download_debs(dest_dir: str) -> None:
             logger.info("Downloaded deb: %s", pkg)
         else:
             logger.info("Skipped deb (not available in this repo): %s", pkg)
+
+    if apt_tmp:
+        shutil.rmtree(apt_tmp, ignore_errors=True)
 
     deb_files = glob.glob(os.path.join(dest_dir, "*.deb"))
     logger.info("Downloaded %d .deb files into bundle", len(deb_files))

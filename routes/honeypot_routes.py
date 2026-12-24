@@ -416,14 +416,14 @@ def add_instance():
             b_avail = b_info.get("available", False) if b_info else False
         except Exception:
             b_avail = False
-        wizard_data = json.dumps({
+        wizard_data = {
             "name": name,
             "ip_address": ip_address,
             "token": raw_token,
             "services": services,
             "soc_url": soc_url,
             "bundle_available": b_avail,
-        })
+        }
         return _render_honeypot_page(wizard_data=wizard_data)
     except ValueError as e:
         flash(str(e), "error")
@@ -479,7 +479,10 @@ def update_settings():
     kwargs["elastic_enabled"] = 1 if request.form.get("elastic_enabled") else 0
     kwargs["elastic_host"] = request.form.get("elastic_host", "").strip()
     kwargs["elastic_index"] = request.form.get("elastic_index", "").strip()
-    kwargs["elastic_api_key"] = request.form.get("elastic_api_key", "").strip()
+    # Blank keeps the saved key; clearing the host clears the key too
+    api_key = request.form.get("elastic_api_key", "").strip()
+    if api_key or not kwargs["elastic_host"]:
+        kwargs["elastic_api_key"] = api_key
     kwargs["elastic_tls_verify"] = 1 if request.form.get("elastic_tls_verify") else 0
     kwargs["syslog_enabled"] = 1 if request.form.get("syslog_enabled") else 0
     kwargs["syslog_host"] = request.form.get("syslog_host", "").strip()
@@ -513,6 +516,11 @@ def test_elasticsearch():
         settings = request.get_json(silent=True)
         if not settings:
             return jsonify({"success": False, "message": "No JSON body provided."}), 400
+        if not settings.get("elastic_api_key"):
+            saved = _get_honeypot_manager().get_settings()
+            # Only send the saved key to the host it was saved for
+            if settings.get("elastic_host") == saved.get("elastic_host"):
+                settings["elastic_api_key"] = saved.get("elastic_api_key")
         if _alert_forwarder is not None:
             result = _alert_forwarder.test_elasticsearch(settings)
         else:

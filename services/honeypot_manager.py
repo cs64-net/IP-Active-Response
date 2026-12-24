@@ -1123,7 +1123,6 @@ class HoneypotManager:
             "name": row["name"],
             "ip_address": row["ip_address"],
             "services": services,
-            "token_hash": row["token_hash"],
             "token_prefix": row["token_prefix"],
             "registered_at": row["registered_at"],
             "last_alert_at": last_alert_at,

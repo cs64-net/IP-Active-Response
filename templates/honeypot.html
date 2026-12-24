@@ -252,7 +252,7 @@
                         <td class="small text-muted">{{ instance.last_alert_at or '—' }}</td>
                         <td><span class="badge bg-primary bg-opacity-25">{{ instance.alert_count or 0 }}</span></td>
                         <td>
-                            <form method="POST" action="{{ url_for('honeypot.delete_instance', instance_id=instance.id) }}" class="d-inline" onsubmit="return confirm('Delete instance {{ instance.name }}? This will also remove associated alerts, block entries, and unblock any IPs that were only blocked by this instance.')">
+                            <form method="POST" action="{{ url_for('honeypot.delete_instance', instance_id=instance.id) }}" class="d-inline" onsubmit='return confirm({{ ("Delete instance " ~ instance.name ~ "? This will also remove associated alerts, block entries, and unblock any IPs that were only blocked by this instance.")|tojson }})'>
                                 <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete instance">
                                     <i class="bi bi-trash"></i>
                                 </button>
@@ -516,7 +516,7 @@
                 <div class="col-md-6">
                     <label for="elastic-api-key" class="form-label small fw-semibold">API Key</label>
                     <input type="password" class="form-control" id="elastic-api-key" name="elastic_api_key"
-                           value="{{ settings.elastic_api_key or '' }}" placeholder="Optional API key">
+                           value="" placeholder="{{ 'Saved. Leave blank to keep it' if settings.elastic_api_key else 'Optional API key' }}">
                 </div>
                 <div class="col-md-6 d-flex align-items-end">
                     <div class="form-check form-switch">
@@ -1400,7 +1400,7 @@ function testSyslog() {
 // Setup Wizard — trigger after registration
 {% if wizard_data %}
 (function() {
-    var wizData = {{ wizard_data | safe }};
+    var wizData = {{ wizard_data | tojson }};
     function startWizard() {
         try {
             initSetupWizard(wizData);

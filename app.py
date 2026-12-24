@@ -13,6 +13,7 @@ from flask import Flask, flash, render_template
 from apscheduler.schedulers.background import BackgroundScheduler
 from config import Config
 from database import get_db, init_db
+from security import init_security
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,7 @@ def create_app(config_class=Config):
     # Initialize database
     db_path = app.config.get("DATABASE_PATH", Config.DATABASE_PATH)
     init_db(db_path)
+    init_security(app)
 
     # Register blueprints
     from routes.auth_routes import auth_bp

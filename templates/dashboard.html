@@ -806,7 +806,7 @@
                         selectedIPs.delete(ip);
                         setTimeout(function() { pollDashboard(); }, 300);
                     } else {
-                        confirmSpan.innerHTML = '<span class="text-danger small">' + data.message + '</span>';
+                        confirmSpan.innerHTML = '<span class="text-danger small">' + esc(data.message) + '</span>';
                     }
                 })
                 .catch(function() {
@@ -888,7 +888,7 @@
         bulkCountSpan.textContent = valid + ' valid IP(s)' + (invalid.length ? ', ' + invalid.length + ' invalid' : '');
         var errDiv = document.getElementById('bulk-validation-errors');
         if (invalid.length > 0 && invalid.length <= 10) {
-            errDiv.innerHTML = '<span class="text-warning">Invalid: ' + invalid.map(function(i) { return '<code>' + i + '</code>'; }).join(', ') + '</span>';
+            errDiv.innerHTML = '<span class="text-warning">Invalid: ' + invalid.map(function(i) { return '<code>' + esc(i) + '</code>'; }).join(', ') + '</span>';
         } else if (invalid.length > 10) {
             errDiv.innerHTML = '<span class="text-warning">' + invalid.length + ' invalid entries</span>';
         } else {
@@ -1093,7 +1093,7 @@
                             : d.status === 'offline' ? 'bi-circle' : 'bi-question-circle';
                         var displayName = d.friendly_name || d.hostname;
                         var hostnameRow = d.friendly_name
-                            ? '<p class="card-text mb-1"><small class="text-body-secondary"><code>' + d.hostname + '</code></small></p>'
+                            ? '<p class="card-text mb-1"><small class="text-body-secondary"><code>' + esc(d.hostname) + '</code></small></p>'
                             : '';
                         var blockMethod = d.block_method ? d.block_method.replace(/_/g, ' ').replace(/\b\w/g, function(c) { return c.toUpperCase(); }) : '';
                         var syncRow = d.total_blocked > 0
@@ -1102,7 +1102,7 @@
                         html += '<div class="col-md-4 col-lg-3">' +
                             '<div class="card device-card h-100"><div class="card-body text-center py-4">' +
                             '<div class="mb-2" style="font-size:2rem">' + icon + '</div>' +
-                            '<h6 class="card-title fw-semibold mb-1">' + displayName + '</h6>' +
+                            '<h6 class="card-title fw-semibold mb-1">' + esc(displayName) + '</h6>' +
                             hostnameRow +
                             '<p class="card-text mb-2"><small class="text-body-secondary">' + (deviceTypeLabels[d.device_type] || d.device_type.charAt(0).toUpperCase() + d.device_type.slice(1)) + '</small>' +
                             (blockMethod ? '<br><small class="text-body-secondary opacity-75">' + blockMethod + '</small>' : '') +

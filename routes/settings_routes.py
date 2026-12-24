@@ -313,6 +313,7 @@ def create_floating_rule(device_id):
 
         # Create pfSense client and execute
         client = PfSenseClient(
+            verify_ssl=bool(device.get("verify_identity")),
             host=device["hostname"],
             username=device.get("web_username", ""),
             password=device.get("web_password", ""),
@@ -444,6 +445,7 @@ def setup_device(device_id):
                 blocklist = blocklist_service.get_blocklist()
                 blocked_ips = [entry["ip_address"] for entry in blocklist]
                 client = PfSenseClient(
+                    verify_ssl=bool(device.get("verify_identity")),
                     host=device["hostname"],
                     username=device.get("web_username", ""),
                     password=device.get("web_password", ""),
@@ -510,6 +512,7 @@ def switch_block_method(device_id):
         steps = []
 
         client = PfSenseClient(
+            verify_ssl=bool(device.get("verify_identity")),
             host=device["hostname"],
             username=device.get("web_username", ""),
             password=device.get("web_password", ""),

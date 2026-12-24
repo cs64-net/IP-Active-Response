@@ -7,10 +7,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends dnsutils curl &
 
 # Install Python dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt gunicorn
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
-COPY app.py config.py database.py auth.py rate_limiter.py ./
+COPY app.py config.py database.py auth.py rate_limiter.py security.py ./
 COPY routes/ routes/
 COPY services/ services/
 COPY clients/ clients/
@@ -19,13 +19,15 @@ COPY static/ static/
 COPY scripts/ scripts/
 COPY opencanary/ opencanary/
 
-# Create volume mount point for persistent data
-RUN mkdir -p /data
+# Unprivileged runtime user; /data is the persistent volume
+RUN useradd --create-home --shell /usr/sbin/nologin app \
+    && mkdir -p /data /app/offline_bundle \
+    && chown app:app /data /app/offline_bundle
 
-ENV SECRET_KEY="change-me-in-production"
 ENV DATABASE_PATH="/data/soc_ip_blocker.db"
 ENV PYTHONUNBUFFERED=1
 
 EXPOSE 5000
 
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", "--threads", "4", "app:create_app()"]
+# Starts as root only to take ownership of volumes created by older images
+CMD ["sh", "-c", "chown -R app:app /data && exec setpriv --reuid=app --regid=app --init-groups env HOME=/home/app gunicorn --bind 0.0.0.0:5000 --workers 1 --threads 4 'app:create_app()'"]

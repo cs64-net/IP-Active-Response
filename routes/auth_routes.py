@@ -5,6 +5,7 @@ from flask import Blueprint, flash, jsonify, redirect, render_template, request,
 from auth import login_required, verify_password
 from database import get_db
 from rate_limiter import RateLimiter
+from security import password_fingerprint
 
 auth_bp = Blueprint("auth", __name__)
 
@@ -41,7 +42,10 @@ def login():
             ).fetchone()
 
         if user and verify_password(user["password_hash"], password):
+            session.clear()  # prevent session fixation
+            session.permanent = True
             session["user"] = user["username"]
+            session["pwf"] = password_fingerprint(user["password_hash"])
             # Flag if using default credentials so we can prompt a password change
             if username == "admin" and password == "admin":
                 session["must_change_password"] = True
@@ -145,14 +149,16 @@ def change_password():
     if not target_username or target_username == current_user:
         if not current_password:
             return jsonify({"success": False, "message": "Current password is required."}), 400
+        new_hash = hash_password(new_password)
         with get_db() as conn:
             user = conn.execute("SELECT password_hash FROM users WHERE username = ?", (current_user,)).fetchone()
             if not user or not verify_pw(user["password_hash"], current_password):
                 return jsonify({"success": False, "message": "Current password is incorrect."}), 400
             conn.execute(
                 "UPDATE users SET password_hash = ? WHERE username = ?",
-                (hash_password(new_password), current_user),
+                (new_hash, current_user),
             )
+        session["pwf"] = password_fingerprint(new_hash)
         session.pop("must_change_password", None)
         session["show_welcome"] = True
         return jsonify({"success": True, "message": "Password changed successfully."})

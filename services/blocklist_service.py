@@ -5,6 +5,7 @@ import sqlite3
 from typing import Dict, List, Tuple
 
 from database import get_db
+from services.ip_validation import parse_network
 
 
 class BlocklistService:
@@ -27,11 +28,7 @@ class BlocklistService:
             Tuple of (is_valid, error_message). error_message is empty if valid.
         """
         try:
-            addr = ip_address.strip()
-            if "/" in addr:
-                ipaddress.ip_network(addr, strict=False)
-            else:
-                ipaddress.ip_address(addr)
+            parse_network(ip_address)
             return (True, "")
         except ValueError as e:
             return (False, str(e))

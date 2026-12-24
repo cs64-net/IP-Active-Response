@@ -97,7 +97,7 @@ class ElasticsearchClient:
             resp = requests.get(f"{host}/", headers=headers, verify=tls_verify, timeout=10)
             if resp.ok:
                 return {"success": True, "message": "Connected to Elasticsearch cluster"}
-            return {"success": False, "message": f"HTTP {resp.status_code}: {resp.text}"}
+            return {"success": False, "message": f"HTTP {resp.status_code} from server"}
         except requests.exceptions.RequestException as exc:
             return {"success": False, "message": str(exc)}
 

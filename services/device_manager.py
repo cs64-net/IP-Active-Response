@@ -789,13 +789,14 @@ class DeviceManager:
             "friendly_name", "ssh_key", "sudo_password",
             "enable_password", "group_name", "api_port",
             "cloud_credentials", "cloud_region", "cloud_resource_id",
+            "verify_identity",
         }
         invalid = set(kwargs.keys()) - allowed
         if invalid:
             raise ValueError(f"Invalid fields: {invalid}")
 
         # Skip blank password fields on edit to preserve existing passwords
-        password_fields = {"ssh_password", "web_password", "enable_password"}
+        password_fields = {"ssh_password", "web_password", "enable_password", "sudo_password", "ssh_key"}
         kwargs = {
             k: v for k, v in kwargs.items()
             if k not in password_fields or v != ""

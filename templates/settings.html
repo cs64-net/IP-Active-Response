@@ -261,12 +261,12 @@
             }
             var html = '';
             data.users.forEach(function(u) {
-                html += '<tr><td class="fw-semibold">' + u.username;
+                html += '<tr><td class="fw-semibold">' + esc(u.username);
                 if (u.username === currentUser) html += ' <span class="badge bg-primary bg-opacity-25 ms-1">you</span>';
                 html += '</td><td>';
-                html += '<button class="btn btn-sm btn-outline-primary me-1 cp-btn" data-username="' + u.username + '"><i class="bi bi-key me-1"></i>Password</button>';
+                html += '<button class="btn btn-sm btn-outline-primary me-1 cp-btn" data-username="' + esc(u.username) + '"><i class="bi bi-key me-1"></i>Password</button>';
                 if (u.username !== currentUser) {
-                    html += '<button class="btn btn-sm btn-outline-danger remove-user-btn" data-username="' + u.username + '"><i class="bi bi-trash me-1"></i>Remove</button>';
+                    html += '<button class="btn btn-sm btn-outline-danger remove-user-btn" data-username="' + esc(u.username) + '"><i class="bi bi-trash me-1"></i>Remove</button>';
                 }
                 html += '</td></tr>';
             });
@@ -331,7 +331,7 @@
         })
         .then(function(r) { return r.json(); })
         .then(function(data) {
-            resultDiv.innerHTML = '<div class="' + (data.success ? 'text-success' : 'text-danger') + ' small">' + data.message + '</div>';
+            resultDiv.innerHTML = '<div class="' + (data.success ? 'text-success' : 'text-danger') + ' small">' + esc(data.message) + '</div>';
             btn.disabled = false;
             btn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Create User';
             if (data.success) {
@@ -374,7 +374,7 @@
         })
         .then(function(r) { return r.json(); })
         .then(function(data) {
-            resultDiv.innerHTML = '<div class="' + (data.success ? 'text-success' : 'text-danger') + ' small">' + data.message + '</div>';
+            resultDiv.innerHTML = '<div class="' + (data.success ? 'text-success' : 'text-danger') + ' small">' + esc(data.message) + '</div>';
             btn.disabled = false;
             if (data.success) {
                 setTimeout(function() { bootstrap.Modal.getInstance(document.getElementById('changePasswordModal')).hide(); }, 1000);
@@ -399,8 +399,8 @@
             var html = '';
             data.ranges.forEach(function(range) {
                 html += '<span class="badge bg-secondary bg-opacity-50 me-1 mb-1 py-2 px-3" style="font-family:\'Courier New\',Courier,monospace;font-size:0.85rem">'
-                      + range
-                      + ' <button type="button" class="btn-close btn-close-white ms-2 remove-range-btn" style="font-size:0.6rem" data-range="' + range + '" aria-label="Remove"></button>'
+                      + esc(range)
+                      + ' <button type="button" class="btn-close btn-close-white ms-2 remove-range-btn" style="font-size:0.6rem" data-range="' + esc(range) + '" aria-label="Remove"></button>'
                       + '</span>';
             });
             container.innerHTML = html;
@@ -419,9 +419,9 @@
                         var resultDiv = document.getElementById('protected-range-result');
                         if (data.success) {
                             loadProtectedRanges();
-                            resultDiv.innerHTML = '<span class="text-success">' + data.message + '</span>';
+                            resultDiv.innerHTML = '<span class="text-success">' + esc(data.message) + '</span>';
                         } else {
-                            resultDiv.innerHTML = '<span class="text-danger">' + data.message + '</span>';
+                            resultDiv.innerHTML = '<span class="text-danger">' + esc(data.message) + '</span>';
                         }
                         setTimeout(function() { resultDiv.innerHTML = ''; }, 3000);
                     });
@@ -450,9 +450,9 @@
             if (data.success) {
                 input.value = '';
                 loadProtectedRanges();
-                resultDiv.innerHTML = '<span class="text-success">' + data.message + '</span>';
+                resultDiv.innerHTML = '<span class="text-success">' + esc(data.message) + '</span>';
             } else {
-                resultDiv.innerHTML = '<span class="text-danger">' + data.message + '</span>';
+                resultDiv.innerHTML = '<span class="text-danger">' + esc(data.message) + '</span>';
             }
             btn.disabled = false;
             setTimeout(function() { resultDiv.innerHTML = ''; }, 3000);
@@ -484,9 +484,9 @@
             var html = '';
             data.keys.forEach(function(k) {
                 html += '<tr>' +
-                    '<td class="fw-semibold">' + k.name + '</td>' +
-                    '<td><code>' + k.key_prefix + '</code></td>' +
-                    '<td>' + k.created_by + '</td>' +
+                    '<td class="fw-semibold">' + esc(k.name) + '</td>' +
+                    '<td><code>' + esc(k.key_prefix) + '</code></td>' +
+                    '<td>' + esc(k.created_by) + '</td>' +
                     '<td class="small text-muted">' + (k.created_at || '—') + '</td>' +
                     '<td class="small text-muted">' + (k.last_used_at || 'Never') + '</td>' +
                     '<td><button class="btn btn-sm btn-outline-danger delete-api-key-btn" data-id="' + k.id + '"><i class="bi bi-trash"></i></button></td>' +
@@ -549,7 +549,7 @@
                 resultDiv.innerHTML = '';
                 loadApiKeys();
             } else {
-                resultDiv.innerHTML = '<span class="text-danger">' + data.message + '</span>';
+                resultDiv.innerHTML = '<span class="text-danger">' + esc(data.message) + '</span>';
             }
         })
         .catch(function() {
