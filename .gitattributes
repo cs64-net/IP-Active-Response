@@ -1,0 +1,4 @@
+# Files executed on Linux must keep LF line endings, even on Windows checkouts.
+*.sh            text eol=lf
+*.service       text eol=lf
+opencanary/**/bin/*  text eol=lf

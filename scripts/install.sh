@@ -91,7 +91,7 @@ fi
 log_info "Detected OS family: ${OS_FAMILY}"
 
 # ---------------------------------------------------------------------------
-# 3. Check Python version >= 3.8
+# 3. Check Python version >= 3.10 (OpenCanary's requires-python)
 # ---------------------------------------------------------------------------
 
 if ! command -v python3 &>/dev/null; then
@@ -103,10 +103,10 @@ PYTHON_VERSION="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.
 PYTHON_MAJOR="$(echo "${PYTHON_VERSION}" | cut -d. -f1)"
 PYTHON_MINOR="$(echo "${PYTHON_VERSION}" | cut -d. -f2)"
 
-if [[ "${PYTHON_MAJOR}" -lt 3 ]] || { [[ "${PYTHON_MAJOR}" -eq 3 ]] && [[ "${PYTHON_MINOR}" -lt 8 ]]; }; then
-    log_error "Python ${PYTHON_VERSION} is too old. Python 3.8 or higher is required."
+if [[ "${PYTHON_MAJOR}" -lt 3 ]] || { [[ "${PYTHON_MAJOR}" -eq 3 ]] && [[ "${PYTHON_MINOR}" -lt 10 ]]; }; then
+    log_error "Python ${PYTHON_VERSION} is too old. Python 3.10 or higher is required."
     if [[ "${OS_FAMILY}" == "rhel" ]]; then
-        log_error "CentOS 7 ships with Python 3.6 by default. Please install Python 3.8+ from the SCL or EPEL repository, or upgrade to CentOS 8/9."
+        log_error "RHEL-family releases often default to an older python3. Install Python 3.10+ and make it the python3 on PATH."
     fi
     exit 2
 fi
@@ -274,10 +274,13 @@ log_info "Virtual environment ready."
 log_info "Installing Python wheel dependencies from ${WHEELS_DIR}..."
 # Use --find-links so pip selects only compatible wheels for this platform/Python.
 # Do NOT glob *.whl directly — the bundle contains wheels for multiple Python versions.
+PACKAGE_LIST="${SCRIPT_DIR}/requirements-offline.txt"
+if [[ ! -f "${PACKAGE_LIST}" ]]; then
+    log_error "Package list not found: ${PACKAGE_LIST}. Rebuild the bundle."
+    exit 5
+fi
 if ! "${VENV_PATH}/bin/pip" install --no-index --find-links "${WHEELS_DIR}" \
-    Twisted pyasn1 cryptography simplejson requests zope.interface \
-    PyPDF2 fpdf passlib Jinja2 ntlmlib bcrypt 'setuptools<81' urllib3 \
-    hpfeeds pyOpenSSL service-identity; then
+    -r "${PACKAGE_LIST}"; then
     log_error "Failed to install wheel dependencies."
     exit 5
 fi
@@ -296,8 +299,8 @@ fi
 
 log_info "Installing OpenCanary from ${OPENCANARY_SRC}..."
 # Use --no-deps because all dependencies were already installed in step 6.
-# This avoids version-pinning conflicts (e.g. setup.py pins Twisted==24.11.0
-# but the bundle ships a newer version).
+# This avoids version-pinning conflicts (OpenCanary pins exact versions in
+# pyproject.toml, but the bundle ships the newest compatible releases).
 if ! "${VENV_PATH}/bin/pip" install --no-index --no-deps --find-links "${WHEELS_DIR}" "${OPENCANARY_SRC}"; then
     log_error "Failed to install OpenCanary from source."
     exit 6
@@ -305,16 +308,13 @@ fi
 
 log_info "OpenCanary installed."
 
-# Verify the venv can import pkg_resources (needed by opencanary.tac)
-if ! "${VENV_PATH}/bin/python3" -c "import pkg_resources; print('pkg_resources OK')"; then
-    log_error "pkg_resources not importable — setuptools may be too new (v82+ removed it)."
-    log_error "Attempting to fix by installing setuptools<81..."
-    if ! "${VENV_PATH}/bin/pip" install --no-index --find-links "${WHEELS_DIR}" 'setuptools<81'; then
-        log_error "No compatible setuptools wheel found in bundle. Rebuild the bundle."
-        exit 6
-    fi
+# Verify the installed package imports (opencanary.tac uses importlib.metadata,
+# so pkg_resources is no longer required).
+if ! "${VENV_PATH}/bin/python3" -c "import opencanary, twisted; print('opencanary', opencanary.__version__)"; then
+    log_error "OpenCanary was installed but cannot be imported."
+    exit 6
 fi
-log_info "Venv verification passed (pkg_resources importable)."
+log_info "Venv verification passed (opencanary importable)."
 
 # ---------------------------------------------------------------------------
 # 8. Write configuration file
