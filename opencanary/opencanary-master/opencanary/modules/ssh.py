@@ -1,5 +1,5 @@
 from opencanary.modules import CanaryService
-from pkg_resources import resource_filename
+from importlib.resources import files
 
 import twisted
 import os
@@ -196,6 +196,7 @@ class HoneyPotTransport(transport.SSHServerTransport):
         self.dhGexRequest = packet
         min, ideal, max = struct.unpack(">3L", packet)
         self.g, self.p = self.factory.getDHPrime(min)
+        self._startEphemeralDH()
         self.sendPacket(MSG_KEX_DH_GEX_GROUP, MP(self.p) + MP(self.g))
 
     # this seems to be the only reliable place of catching lost connection
@@ -273,7 +274,7 @@ class HoneyPotSSHFactory(factory.SSHFactory):
         _modulis = [
             "/etc/ssh/moduli",
             "/private/etc/moduli",
-            resource_filename("opencanary", "data/moduli"),
+            str(files("opencanary").joinpath("data", "moduli")),
         ]
         _primes = None
         for _moduli in _modulis:

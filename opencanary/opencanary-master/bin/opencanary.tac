@@ -2,10 +2,10 @@ import traceback
 import warnings
 import sys
 from twisted.application import service
-from twisted.internet import task
-from pkg_resources import iter_entry_points
+from importlib.metadata import entry_points
 
-from opencanary.config import config, is_docker
+from opencanary import __version__
+from opencanary.config import Config, is_docker
 from opencanary.logger import getLogger
 from opencanary.modules.http import CanaryHTTP
 from opencanary.modules.https import CanaryHTTPS
@@ -23,6 +23,14 @@ from opencanary.modules.git import CanaryGit
 from opencanary.modules.redis import CanaryRedis
 from opencanary.modules.tcpbanner import CanaryTCPBanner
 from opencanary.modules.rdp import CanaryRDP
+from opencanary.modules.mongodb import CanaryMongoDB
+
+config = Config()
+errors = config.checkValues()
+if errors:
+    for error in errors:
+        print(error)
+    sys.exit(1)
 
 
 def warn(*args, **kwargs):
@@ -41,6 +49,7 @@ MODULES = [
     CanaryGit,
     CanaryHTTP,
     CanaryHTTPS,
+    CanaryMongoDB,
     CanaryMySQL,
     CanaryNtp,
     CanaryRDP,
@@ -162,9 +171,9 @@ start_modules = []
 
 # Add all custom modules
 # (Permanently enabled as they don't officially use settings yet)
-for ep in iter_entry_points(ENTRYPOINT):
+for ep in entry_points(group=ENTRYPOINT):
     try:
-        klass = ep.load(require=False)
+        klass = ep.load()
         start_modules.append(klass)
     except Exception:
         err = "Failed to load class from the entrypoint: %s. %s" % (
@@ -179,29 +188,5 @@ start_modules.extend(filter(lambda m: config.moduleEnabled(m.NAME), MODULES))
 for klass in start_modules:
     start_mod(application, klass)
 
-msg = "Canary running!!!"
+msg = "Canary running!!! (OpenCanary version %s)" % __version__
 logMsg({"logdata": msg})
-
-# ── Periodic heartbeat ──
-# Re-send the boot event every 300 seconds so the SOC dashboard knows
-# this instance is still alive.  Uses reactor.callWhenRunning to ensure
-# the LoopingCall only starts after the Twisted reactor is fully up.
-HEARTBEAT_INTERVAL = 300  # seconds
-
-def _heartbeat():
-    try:
-        data = {"logtype": 1000, "src_host": "127.0.0.1", "dst_host": "127.0.0.1"}
-        data["logdata"] = {"msg": "Canary heartbeat"}
-        logger.log(data, retry=False)
-    except Exception:
-        pass  # Don't let heartbeat errors crash the service
-
-def _start_heartbeat():
-    try:
-        loop = task.LoopingCall(_heartbeat)
-        loop.start(HEARTBEAT_INTERVAL, now=False)
-    except Exception:
-        pass
-
-from twisted.internet import reactor
-reactor.callWhenRunning(_start_heartbeat)

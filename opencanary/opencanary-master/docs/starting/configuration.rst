@@ -43,6 +43,37 @@ For this configuration, you will need to set up your own Windows File Share. Ple
 `portscan` - a log watcher that works with iptables to monitor when your Opencanary is being scanned.
 At this stage, the portscan module supports the detection of Nmap OS, Nmap FIN, Nmap OS, Nmap NULL, and normal port scans.
 
+Custom HTTP(S) service skins
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``http.skin`` and ``https.skin`` select one of the built-in skins. To use your
+own skin, set ``http.skindir`` to the directory that contains it. HTTPS uses
+the same ``http.skindir`` setting.
+
+A skin directory has this layout:
+
+.. code-block:: text
+
+   my_skin/
+   ├── index.html      # required: login page, served at /index.html
+   ├── 403.html        # required: "forbidden" error page
+   ├── 404.html        # required: "not found" error page
+   ├── redirect.html   # optional: body of the redirect from / to /index.html
+   └── static/         # optional: other assets (CSS, JavaScript, images, ...)
+
+* ``index.html``, ``403.html``, ``404.html`` and ``redirect.html`` must be in
+  the root of the skin directory. OpenCanary does not look for them anywhere
+  else, including the ``static`` folder.
+* In ``index.html``, content between ``<!--STARTERR-->`` and ``<!--ENDERR-->``
+  is only shown after a failed login attempt.
+* In ``403.html`` and ``404.html``, ``[[URL]]`` is replaced with the requested
+  path and ``[[BANNER]]`` with the ``http.banner`` value.
+* If ``redirect.html`` is missing, a default redirect body is sent instead.
+* Everything in ``static`` is served from the web root, so
+  ``static/css/style.css`` is available at ``/css/style.css``. Keep the
+  templates above out of ``static``: they are not used from there, and anything
+  in ``static`` can be downloaded directly.
+
 Logger Configuration
 --------------------
 
@@ -180,6 +211,8 @@ you will receive a json formatted config file at `/etc/opencanary/opencanary.con
         "ip.ignorelist": [ ],
         "git.enabled": false,
         "git.port" : 9418,
+        "git.max_connections": 32,
+        "git.timeout": 10,
         "ftp.enabled": true,
         "ftp.port": 21,
         "ftp.banner": "FTP server ready",
@@ -250,6 +283,11 @@ you will receive a json formatted config file at `/etc/opencanary/opencanary.con
         "ssh.version": "SSH-2.0-OpenSSH_5.1p1 Debian-4",
         "redis.enabled": false,
         "redis.port": 6379,
+        "redis.max_arg_length": 30,
+        "redis.max_bulk_string_length": 65536,
+        "redis.timeout": 5,
+        "redis.timeout": 10,
+        "redis.max_connections": 128,
         "rdp.enabled": false,
         "rdp.port": 3389,
         "sip.enabled": false,
@@ -276,6 +314,8 @@ you will receive a json formatted config file at `/etc/opencanary/opencanary.con
         "telnet.enabled": false,
         "telnet.port": "23",
         "telnet.banner": "",
+        "telnet.max_connections": 64,
+        "telnet.timeout": 120,
         "telnet.honeycreds": [
             {
                 "username": "admin",
@@ -296,12 +336,68 @@ you will receive a json formatted config file at `/etc/opencanary/opencanary.con
 Other Configuration Options
 ---------------------------
 
-These configuration options aren't present in the default config file but may be added.
+These configuration options are also available.
 
-+------------------------+-----------+---------------------------------------------------------------------------+
-| Option Key             | Default   |  Description                                                              |
-+========================+===========+===========================================================================+
-| device.listen_addr     | ""        | Controls which IP interface the Git, RDP, Redis, and VNC modules bind to. |
-+------------------------+-----------+---------------------------------------------------------------------------+
+.. list-table::
+   :header-rows: 1
+
+   * - Option Key
+     - Default
+     - Description
+   * - device.listen_addr
+     - ""
+     - Controls which IP interface the Git, RDP, Redis, and VNC modules bind to.
+   * - git.max_connections
+     - 32
+     - Maximum number of concurrent connections accepted by the Git module.
+   * - git.timeout
+     - 10
+     - Seconds a Git connection may remain inactive before it is closed.
+   * - redis.max_arg_length
+     - 30
+     - Maximum Redis command/argument bytes recorded in a single alert field.
+   * - redis.max_bulk_string_length
+     - 65536
+     - Maximum declared RESP bulk string length accepted by the Redis module.
+   * - redis.timeout
+     - 10
+     - Seconds a Redis connection may remain idle before timing out.
+   * - redis.max_connections
+     - 128
+     - Maximum concurrent Redis connections; set to 0 to disable the limit.
+   * - telnet.max_connections
+     - 64
+     - Maximum number of concurrent connections accepted by the Telnet module. The default matches systemd socket units using ``Accept=yes``.
+   * - telnet.timeout
+     - 120
+     - Seconds a Telnet connection may remain inactive before it is closed.
+
+TCP Resource Limits
+~~~~~~~~~~~~~~~~~~~
+
+The RDP, VNC and TCP banner listeners limit concurrent connections and idle time. They also support optional limits on total connection lifetime.
+
+Use the prefixes ``rdp``, ``vnc`` or a specific banner instance such as ``tcpbanner_1`` for the following options:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Option Key
+     - Default
+     - Description
+   * - <prefix>.max_connections
+     - 32
+     - Maximum concurrent accepted connections per listener. Excess connections are closed immediately.
+   * - <prefix>.idle_timeout
+     - 30 for RDP, 20 for VNC, and 60 for TCP banners. TCP banners with keepalive enabled have no application idle timeout by default.
+     - Seconds without incoming data before the connection is aborted.
+   * - <prefix>.max_duration
+     - 0 for TCP banners and 60 for RDP and VNC
+     - Maximum connection lifetime in seconds, even when the client keeps sending data. Set to 0 for no total lifetime limit.
+
+A ``max_duration`` of 0 disables the connection lifetime limit. Set ``idle_timeout`` explicitly to apply an application idle timeout to a banner instance's keepalive connections. TCP keepalive probes do not reset this timer.
+
+Contact
+-------
 
 Should you have any other questions regarding configuration or setup, please do not hesitate to contact us on `GitHub <https://github.com/thinkst/opencanary>`_.

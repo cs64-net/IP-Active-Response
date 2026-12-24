@@ -1,7 +1,7 @@
 import sys
 import warnings
 import os.path
-from pkg_resources import resource_filename
+from importlib.resources import files
 from twisted.application import internet
 from twisted.internet.protocol import Factory
 from twisted.internet.protocol import DatagramProtocol
@@ -21,11 +21,8 @@ class CanaryProtocol(protocol.Protocol):
             kwargs["transport"] = self.transport
             return self.factory.log(*args, **kwargs)
 
-        raise AttributeError(
-            """Instance of %s does not have 'factory' attribute
-        or factory does not have a log function."""
-            % self.__class__.__name__
-        )
+        raise AttributeError("""Instance of %s does not have 'factory' attribute
+        or factory does not have a log function.""" % self.__class__.__name__)
 
 
 protocol.Protocol = CanaryProtocol
@@ -48,7 +45,7 @@ class CanaryService(object):
     def resource_dir(klass):
         """Read-Only module resource directory"""
         path = os.path.join("data", klass.NAME)
-        return resource_filename(__name__, path)
+        return str(files(__name__).joinpath(path))
 
     @classmethod
     def resource_filename(klass, *args):
@@ -163,6 +160,10 @@ if sys.platform.startswith("linux"):  # noqa: C901
         ):
             if not self.f:
                 return
+
+            # copytruncate keeps the inode but can leave our offset past EOF.
+            if os.fstat(self.f.fileno()).st_size < self.f.tell():
+                self.f.seek(0)
 
             lines = self.f.read().strip().split("\n")
 

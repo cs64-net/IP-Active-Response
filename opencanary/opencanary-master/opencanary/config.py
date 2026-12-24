@@ -2,13 +2,14 @@ import os
 import sys
 import json
 import itertools
+import math
 import string
 import re
 from os.path import expanduser
-from pkg_resources import resource_filename
+from importlib.resources import files
 from pathlib import Path
 
-SAMPLE_SETTINGS = resource_filename(__name__, "data/settings.json")
+SAMPLE_SETTINGS = str(files("opencanary").joinpath("data", "settings.json"))
 SETTINGS = "opencanary.conf"
 
 
@@ -37,6 +38,39 @@ def is_docker():
 SERVICE_REGEXES = {
     "ssh.version": r"(SSH-(2.0|1.5|1.99|1.0)-([!-,\-./0-~]+(:?$|\s))(?:[ -~]*)){1,253}$",
 }
+
+INTEGER_RANGES = {
+    "redis.max_arg_length": (0, None),
+    "redis.max_bulk_string_length": (1, None),
+    "redis.max_connections": (0, None),
+}
+
+NUMBER_RANGES = {
+    "redis.timeout": (0, None),
+}
+
+
+TCP_LIMIT_SETTING = re.compile(
+    r"(?:rdp|vnc|tcpbanner_[1-9][0-9]*)\.(max_connections|idle_timeout|max_duration)"
+)
+
+
+def parse_positive_number(key, value, *, integer=False, allow_zero=False):
+    try:
+        number = float(value)
+        if (
+            isinstance(value, bool)
+            or not math.isfinite(number)
+            or number < 0
+            or (number == 0 and not allow_zero)
+        ):
+            raise ValueError()
+        if integer and number != int(number):
+            raise ValueError()
+    except (TypeError, ValueError, OverflowError):
+        requirement = "non-negative" if allow_zero else "positive"
+        raise ConfigException(key, "Must be a finite %s number" % requirement)
+    return int(number) if integer else number
 
 
 class Config:
@@ -124,6 +158,16 @@ class Config:
         TODO: delegate module tests to appropriate module
         """
 
+        limit_setting = TCP_LIMIT_SETTING.fullmatch(key)
+        if limit_setting:
+            option = limit_setting[1]
+            parse_positive_number(
+                key,
+                val,
+                integer=option == "max_connections",
+                allow_zero=option == "max_duration",
+            )
+
         if key.endswith(".enabled"):
             if not ((val is True) or (val is False)):
                 raise ConfigException(
@@ -139,6 +183,47 @@ class Config:
                 raise ConfigException(
                     key, "Invalid port number (%s). Must be between 1 and 65535." % val
                 )
+
+        if key in INTEGER_RANGES:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ConfigException(key, "%s must be an integer." % key)
+
+            min_value, max_value = INTEGER_RANGES[key]
+            if min_value is not None and val < min_value:
+                raise ConfigException(key, "%s must be at least %s." % (key, min_value))
+            if max_value is not None and val > max_value:
+                raise ConfigException(key, "%s must be at most %s." % (key, max_value))
+
+        if key in NUMBER_RANGES:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ConfigException(key, "%s must be a number." % key)
+
+            min_value, max_value = NUMBER_RANGES[key]
+            if min_value is not None and val < min_value:
+                raise ConfigException(key, "%s must be at least %s." % (key, min_value))
+            if max_value is not None and val > max_value:
+                raise ConfigException(key, "%s must be at most %s." % (key, max_value))
+
+        if key == "git.max_connections":
+            if type(val) is not int or val < 1:
+                raise ConfigException(
+                    key, "git.max_connections must be a positive integer."
+                )
+
+        if key == "git.timeout":
+            if type(val) is not int or val < 1:
+                raise ConfigException(key, "git.timeout must be a positive number.")
+
+        if key == "telnet.max_connections":
+            if type(val) is not int or val < 1:
+                raise ConfigException(
+                    key, "telnet.max_connections must be a positive integer."
+                )
+
+        if key == "telnet.timeout":
+            if type(val) not in [int, float] or val < 1:
+                raise ConfigException(key, "telnet.timeout must be a positive number.")
+
         # Max length of SSH version string is 255 chars including trailing CR and LF
         # https://tools.ietf.org/html/rfc4253
         if key == "ssh.version" and len(val) > 253:
@@ -206,11 +291,3 @@ class ConfigException(Exception):
 
     def __repr__(self):
         return "<%s %s (%s)>" % (self.__class__.__name__, self.key, self.msg)
-
-
-config = Config()
-errors = config.checkValues()
-if errors:
-    for error in errors:
-        print(error)
-    sys.exit(1)

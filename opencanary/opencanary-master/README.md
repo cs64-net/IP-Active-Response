@@ -45,8 +45,8 @@ OpenCanary is the Open Source version of our commercial [Thinkst Canary](https:/
 
 ## Prerequisites
 
-* AMD64: Python 3.7 (Recommended Python 3.7+)
-* ARM64: Python 3.9+
+* AMD64: Python 3.10+
+* ARM64: Python 3.10+
 * _Optional_ SNMP requires the Python library Scapy
 * _Optional_ Samba module needs a working installation of Samba
 * _Optional_ Portscan uses iptables (not nftables) and is only supported on Linux-based operating systems
@@ -60,6 +60,8 @@ OpenCanary is the Open Source version of our commercial [Thinkst Canary](https:/
 
 The OpenCanary installation essentially involves ensuring the Python environment is ready, then installing the OpenCanary Python package (plus optional extras).
 
+If `uv` is installed, you can use it for virtual environment creation and package installation. If it is not installed, the standard `python`/`pip` flow below continues to work.
+
 ### Installation on Ubuntu
 
 Installation on Ubuntu 22.04 LTS or 24.04 LTS:
@@ -68,6 +70,13 @@ $ sudo apt-get install python3-dev python3-pip python3-virtualenv python3-venv p
 $ virtualenv env/
 $ . env/bin/activate
 $ pip install opencanary
+```
+
+Optional `uv` equivalent:
+```
+$ uv venv env
+$ . env/bin/activate
+$ uv pip install opencanary
 ```
 
 Optional extras (if you wish to use the Windows File Share module, and the SNMP module):
@@ -81,6 +90,12 @@ $ pip install scapy pcapy-ng # if you plan to use the SNMP module
 First, create and activate a new Python virtual environment:
 ```
 $ virtualenv env/
+$ . env/bin/activate
+```
+
+Optional `uv` equivalent:
+```
+$ uv venv env
 $ . env/bin/activate
 ```
 
@@ -110,6 +125,12 @@ $ pip install opencanary
 $ pip install scapy pcapy-ng # optional
 ```
 
+With `uv` installed, the equivalent commands are:
+```
+$ uv pip install opencanary
+$ uv pip install scapy pcapy-ng # optional
+```
+
 The Windows File Share (smb) module is not available on macOS.
 
 ### Installation via Git
@@ -122,6 +143,11 @@ $ cd opencanary
 $ python setup.py sdist
 $ cd dist
 $ pip install opencanary-<version>.tar.gz
+```
+
+With `uv` installed, you can replace the final install step with:
+```
+$ uv pip install opencanary-<version>.tar.gz
 ```
 
 ### Use via pkgx
@@ -143,9 +169,9 @@ OpenCanary Docker images are hosted on Docker Hub. These are only useful on Linu
 
 When OpenCanary starts it looks for config files in the following locations and will stop when the first configuration is found:
 
-1. `./opencanary.conf` (i.e. the directory where OpenCanary is installed)
+1. `/etc/opencanaryd/opencanary.conf`
 2. `~/.opencanary.conf` (i.e. the home directory of the user, usually this will be `root` so `/root/.opencanary.conf`)
-3. `/etc/opencanaryd/opencanary.conf`
+3. `./opencanary.conf` (i.e. the directory where OpenCanary is installed)
 
 To create an initial configuration, run as `root` (you may be prompted for a `sudo` password):
 ```
@@ -156,6 +182,9 @@ $ opencanaryd --copyconfig
 ```
 
 This creates the path and file `/etc/opencanaryd/opencanary.conf`. You must now edit the config file to determine which services and logging options you want to enable.
+
+> [!WARNING]
+> The config file includes complex data, include Python objects for the logging configuration. The configuration is read while the process is running with root privileges. We recommend making the file root-owned and only writable by root. If regular users can write the file, it is possible to escalate privileges to root.
 
 ### Enabling protocol modules and alerting
 
@@ -244,11 +273,11 @@ We welcome PRs to this project. Please read our [Code of Conduct](https://github
 At a minimum you should run `pre-commit` before submitting the PR. Install and run it in the same Python environment that OpenCanary is installed into:
 ```
 $ pip install pre-commit
+$ pre-commit install
 # Do work
 $ git add file
-$ pre-commit
-$ git add file # only run this if pre-commit auto-fixed the file
 $ git commit
+# If pre-commit generated errors, then run "git add ... && git commit" again
 ```
 
 ### Security Vulnerability Reports
