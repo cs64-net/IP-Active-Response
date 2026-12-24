@@ -1,5 +1,6 @@
 """Push engine for concurrent IP block/unblock operations across managed devices."""
 
+from clients.net_security import apply_security
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional
@@ -49,11 +50,11 @@ class PushEngine:
         try:
             if device["device_type"] == "pfsense":
                 client = PfSenseClient(
-                    verify_ssl=bool(device.get("verify_identity")),
                     host=device["hostname"],
                     username=device["web_username"],
                     password=device["web_password"],
                 )
+                apply_security(client, device)
                 if action == "block":
                     if device.get("block_method") == "floating_rule":
                         # Rewrite entire alias from DB to preserve CIDR masks.
@@ -81,7 +82,7 @@ class PushEngine:
                     key_content=device.get("ssh_key"),
                     sudo_password=device.get("sudo_password"),
                 )
-                client.verify_identity = bool(device.get("verify_identity"))
+                apply_security(client, device)
                 if action == "block":
                     client.add_null_route(ip_address)
                 else:

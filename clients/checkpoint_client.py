@@ -48,7 +48,10 @@ class CheckPointClient(BaseDeviceClient):
     groups with numeric suffixes.
     """
 
-    verify_identity = False  # set per device
+    # Set by clients.net_security.apply_security
+    verify_tls = False
+    verify_identity = False
+    legacy_ssh = False
 
     def __init__(self, host: str, api_port: int, username: str,
                  password: str,
@@ -164,7 +167,7 @@ class CheckPointClient(BaseDeviceClient):
         try:
             resp = requests.post(
                 url, json=payload, headers=headers,
-                verify=self.verify_identity, timeout=30,
+                verify=self.verify_tls, timeout=30,
             )
             data = resp.json()
             return data

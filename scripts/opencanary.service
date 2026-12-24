@@ -3,13 +3,11 @@ Description=OpenCanary Honeypot Daemon
 After=network.target
 
 [Service]
-Type=forking
-PIDFile=/var/run/opencanaryd.pid
-Environment=VIRTUAL_ENV=<VIRTUAL_ENV_PATH>
-Environment=PATH=<VIRTUAL_ENV_PATH>/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-Environment=PYTHONPATH=<SITE_PACKAGES_PATH>
-ExecStart=<VIRTUAL_ENV_PATH>/bin/opencanaryd --start
-ExecStop=<VIRTUAL_ENV_PATH>/bin/opencanaryd --stop
+Type=simple
+# "/" keeps OpenCanary from picking up a stray ./opencanary.conf
+WorkingDirectory=/
+Environment=PATH=/opt/opencanary/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/opencanary/venv/bin/python /opt/opencanary/venv/bin/twistd --nodaemon --pidfile= --python /opt/opencanary/venv/bin/opencanary.tac
 Restart=on-failure
 RestartSec=5
 

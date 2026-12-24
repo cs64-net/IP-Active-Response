@@ -35,7 +35,10 @@ class UniFiClient:
     the Network List in their firewall rules or ZBFW zone policies.
     """
 
-    verify_identity = False  # set per device
+    # Set by clients.net_security.apply_security
+    verify_tls = False
+    verify_identity = False
+    legacy_ssh = False
 
     def __init__(self, host: str, api_port: int, username: str,
                  password: str,
@@ -119,7 +122,7 @@ class UniFiClient:
         """
         try:
             self.session = requests.Session()
-            self.session.verify = self.verify_identity
+            self.session.verify = self.verify_tls
 
             login_url = f"{self.base_url}/api/auth/login"
             resp = self.session.post(

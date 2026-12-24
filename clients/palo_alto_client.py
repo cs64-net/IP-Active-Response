@@ -42,7 +42,10 @@ class PaloAltoClient:
     command as required by Palo Alto (Requirement 4.11).
     """
 
-    verify_identity = False  # set per device
+    # Set by clients.net_security.apply_security
+    verify_tls = False
+    verify_identity = False
+    legacy_ssh = False
 
     def __init__(self, host: str, port: int = 22, username: str = "",
                  password: str = "",
@@ -124,7 +127,7 @@ class PaloAltoClient:
             PaloAltoError: If the SSH connection fails.
         """
         client = paramiko.SSHClient()
-        apply_host_key_policy(client, self.verify_identity)
+        apply_host_key_policy(client, self.verify_identity, self.legacy_ssh)
         try:
             client.connect(
                 hostname=self.host,
@@ -261,7 +264,7 @@ class PaloAltoClient:
             "key": self.api_key,
         }
         resp = requests.get(
-            self._api_base_url(), params=params, verify=self.verify_identity, timeout=30,
+            self._api_base_url(), params=params, verify=self.verify_tls, timeout=30,
         )
         if resp.status_code == 200 and "success" in resp.text.lower():
             return True
@@ -297,7 +300,7 @@ class PaloAltoClient:
             "key": self.api_key,
         }
         resp = requests.get(
-            self._api_base_url(), params=params, verify=self.verify_identity, timeout=30,
+            self._api_base_url(), params=params, verify=self.verify_tls, timeout=30,
         )
         if resp.status_code == 200 and "success" in resp.text.lower():
             return
@@ -333,7 +336,7 @@ class PaloAltoClient:
                 "key": self.api_key,
             }
             resp = requests.get(
-                self._api_base_url(), params=params, verify=self.verify_identity, timeout=30,
+                self._api_base_url(), params=params, verify=self.verify_tls, timeout=30,
             )
             # Treat 'success' or 'not found' as OK
             if resp.status_code == 200:
@@ -368,7 +371,7 @@ class PaloAltoClient:
             "key": self.api_key,
         }
         resp = requests.get(
-            self._api_base_url(), params=params, verify=self.verify_identity, timeout=30,
+            self._api_base_url(), params=params, verify=self.verify_tls, timeout=30,
         )
         if resp.status_code == 200:
             return True
@@ -388,7 +391,7 @@ class PaloAltoClient:
             "key": self.api_key,
         }
         resp = requests.get(
-            self._api_base_url(), params=params, verify=self.verify_identity, timeout=120,
+            self._api_base_url(), params=params, verify=self.verify_tls, timeout=120,
         )
         if resp.status_code == 200 and "success" in resp.text.lower():
             logger.info("HTTPS API commit successful on %s", self.host)
@@ -729,7 +732,7 @@ class PaloAltoClient:
                 "cmd": "<show><system><info></info></system></show>",
                 "key": self.api_key,
             }
-            resp = requests.get(url, params=params, verify=self.verify_identity, timeout=10)
+            resp = requests.get(url, params=params, verify=self.verify_tls, timeout=10)
             return resp.status_code == 200 and "success" in resp.text.lower()
         except Exception:
             return False

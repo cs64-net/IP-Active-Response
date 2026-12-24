@@ -4,6 +4,7 @@ Uses APScheduler to run health checks against all managed devices
 at a configurable interval, updating their status in the database.
 """
 
+from clients.net_security import tls_verify
 import logging
 from datetime import datetime, timezone
 from typing import Dict, Optional
@@ -102,7 +103,7 @@ class StatusMonitor:
                 return "online" if client.check_health() else "offline"
             elif device_type == "pfsense":
                 url = hostname if hostname.startswith(("http://", "https://")) else f"https://{hostname}"
-                resp = requests.get(f"{url}/index.php", timeout=10, verify=bool(device.get("verify_identity")))
+                resp = requests.get(f"{url}/index.php", timeout=10, verify=tls_verify(device))
                 return "online" if resp.status_code == 200 else "offline"
             elif device_type in ("linux", "cisco_ios", "cisco_asa", "fortinet", "palo_alto"):
                 import socket
@@ -115,7 +116,7 @@ class StatusMonitor:
             elif device_type == "unifi":
                 api_port = device.get("api_port", 443)
                 url = f"https://{hostname}:{api_port}/"
-                resp = requests.get(url, timeout=10, verify=bool(device.get("verify_identity")))
+                resp = requests.get(url, timeout=10, verify=tls_verify(device))
                 return "online" if resp.status_code == 200 else "offline"
             else:
                 return "offline"

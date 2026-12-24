@@ -101,7 +101,18 @@ Runs on `http://localhost:5000` with debug mode.
 - **Secret key:** if `SECRET_KEY` is not set, a random key is generated and stored next to the database.
 - **HTTPS:** set `SESSION_COOKIE_SECURE=1` when the app is served over HTTPS.
 - **Device identity checks:** off by default, so self-signed certificates and changed SSH host keys are accepted. Tick "Verify device identity" on a device to require a trusted certificate and to pin its SSH host key (stored in `known_hosts` next to the database).
-- **Old SSH devices:** Paramiko 5 no longer supports SHA-1 (`ssh-rsa` host keys or SHA-1 key exchange).
+- **Old SSH devices:** SHA-1 (`ssh-rsa`, SHA-1 key exchange) is off. Enable it per device (Add or Edit Device) or for all devices under Settings, Connection security, where TLS and SSH host key verification can also be switched on.
 - **Not covered:** device credentials are stored unencrypted in the database, and all users have full rights. Restrict access to the data volume and to the web interface.
 
 Run the tests with `pip install -r requirements-dev.txt` and `pytest tests`.
+
+## Offline honeypot bundle
+
+Build it from the Honey Pot page or with `python scripts/build_offline_bundle.py` on a machine with internet access (Python 3.11+). It carries Python 3.12 and every Python package for x86_64 and aarch64. The target needs glibc 2.17+, root and, for the service, systemd:
+
+    mkdir oc && tar -xzf opencanary-offline.tar.gz -C oc
+    sudo bash oc/install.sh --config "$PWD/opencanary.conf"
+
+Not included, because they are distro packages: Samba (SMB honeypot) and iptables-legacy (port scan detection).
+
+`tests/matrix.ps1` re-runs the offline install across distros using Docker.

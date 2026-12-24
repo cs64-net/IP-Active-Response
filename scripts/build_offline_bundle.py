@@ -1,401 +1,202 @@
 #!/usr/bin/env python3
-"""Build the OpenCanary offline installation bundle.
+"""Build a self-contained OpenCanary installation bundle.
 
-This script packages the OpenCanary source tree, pre-downloaded Python wheel
-dependencies, the install shell script, and the systemd service unit into a
-single gzip-compressed tar archive suitable for air-gapped deployment.
+The bundle carries its own Python interpreter and every Python package, so the
+target needs no python3, pip, compiler or package repository. It works on any
+glibc 2.17+ Linux on x86_64 or aarch64.
+
+This script needs internet access and Python 3.11+. The target does not.
 
 Usage:
-    python scripts/build_offline_bundle.py [--source-dir DIR] [--output PATH]
-                                           [--python-version VER] [--platform PLAT]
+    python scripts/build_offline_bundle.py [--output PATH] [--arch x86_64,aarch64]
 """
-
-from typing import List, Optional
 
 import argparse
 import glob
+import hashlib
 import logging
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import tomllib
+import urllib.request
+from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
-# Build backend requirement of OpenCanary's pyproject.toml. pip needs this
-# wheel available offline to build the source tree (see install.sh).
-BUILD_BACKEND_PACKAGES = ["setuptools>=83"]
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_SOURCE = os.path.join(BASE_DIR, "opencanary", "opencanary-master")
 
-# Dependencies that only apply to older target interpreters. ``pip download``
-# evaluates environment markers against the build machine, not against
-# --python-version, so these must be fetched explicitly.
-CONDITIONAL_PACKAGES = [
-    "async-timeout>=4.0.3",  # redis, Python < 3.11.3
-    "tomli",                 # incremental (via Twisted), Python < 3.11
-]
+# Portable CPython from https://github.com/astral-sh/python-build-standalone
+# To update: change the release, version and both SHA-256 digests together.
+PYTHON_VERSION = "3.12"
+PYTHON_FULL = "3.12.16"
+PYTHON_RELEASE = "20261215"
+PYTHON_SHA256 = {
+    "x86_64": "482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad",
+    "aarch64": "377068f63325422b75679c9c1b3f9a73d5630ea545b289cfe4bc6b969dfd1c20",
+}
+ARCHES = tuple(PYTHON_SHA256)
 
-# Name of the generated package list shipped inside the bundle. install.sh
-# installs from this file so the list is never duplicated by hand.
+# Needed by the SNMP and LLMNR modules; optional in OpenCanary's own metadata.
+EXTRA_PACKAGES = ["scapy"]
+
+# Published only as source. They are pure Python, so one wheel fits every target.
+SOURCE_ONLY = ["ntlmlib==0.72", "ordereddict"]
+
 PACKAGE_LIST_NAME = "requirements-offline.txt"
 
-# Pure-Python packages that only publish source distributions. They are
-# downloaded without platform restrictions and pre-built into wheels.
-# Every other dependency is fetched as a wheel per target Python version, so
-# keep this set minimal: this pass picks versions for the build machine only.
-PURE_PYTHON_PACKAGES = {
-    "ntlmlib",
-}
+
+def default_output() -> str:
+    """Bundle location: next to the database, so it survives container rebuilds."""
+    db = os.environ.get("DATABASE_PATH") or os.path.join(BASE_DIR, "soc_ip_blocker.db")
+    return os.environ.get("OFFLINE_BUNDLE_PATH") or os.path.join(
+        os.path.dirname(os.path.abspath(db)), "offline_bundle", "opencanary-offline.tar.gz")
 
 
 def read_dependencies(source_dir: str) -> List[str]:
-    """Return OpenCanary's runtime dependency names from pyproject.toml.
+    """Return OpenCanary's runtime dependencies from pyproject.toml.
 
-    Version pins are dropped on purpose: OpenCanary pins exact versions that
-    can lack wheels for the target Python versions, so the newest compatible
-    release is bundled instead (install.sh uses --no-deps for OpenCanary).
-    Lower bounds (``>=``) are kept so security floors are honoured.
-    The ``setuptools`` entry is replaced by BUILD_BACKEND_PACKAGES.
+    Exact pins are dropped (the newest compatible release is bundled and
+    OpenCanary is installed with --no-deps). ``>=`` floors are kept.
     """
-    import re
-    import tomllib
-
-    pyproject = os.path.join(source_dir, "pyproject.toml")
-    with open(pyproject, "rb") as fh:
+    with open(os.path.join(source_dir, "pyproject.toml"), "rb") as fh:
         data = tomllib.load(fh)
-
-    packages: List[str] = []
-    for dep in data.get("project", {}).get("dependencies", []):
-        match = re.match(r"^\s*([A-Za-z0-9_.\-]+)\s*(.*)$", dep)
-        if not match:
-            continue
-        name, spec = match.group(1), match.group(2).strip()
+    packages = []
+    for dep in data["project"]["dependencies"]:
+        name, spec = re.match(r"^\s*([A-Za-z0-9_.\-]+)\s*(.*)$", dep).groups()
         if name.lower() == "setuptools":
-            continue
-        packages.append(f"{name}{spec}" if spec.startswith(">") else name)
-
-    return packages + BUILD_BACKEND_PACKAGES
-
-
-def _split_packages(packages: List[str]):
-    """Split package specs into (binary, pure-python) lists."""
-    import re
-
-    def base(spec: str) -> str:
-        return re.split(r"[<>=!~ ]", spec, maxsplit=1)[0].lower().replace("_", "-")
-
-    pure = {p.lower() for p in PURE_PYTHON_PACKAGES}
-    binary_pkgs = [p for p in packages if base(p) not in pure]
-    source_pkgs = [p for p in packages if base(p) in pure]
-    return binary_pkgs, source_pkgs
+            packages.append(name)
+        else:
+            packages.append(f"{name}{spec.strip()}" if spec.strip().startswith(">") else name)
+    return packages + EXTRA_PACKAGES
 
 
-# System .deb packages needed on the target that may not be present on a
-# default Ubuntu/Debian minimal install.  We download these during bundle
-# build so the installer can dpkg -i them on air-gapped hosts.
-# We include version-specific python3.X-venv packages for common versions.
-REQUIRED_DEB_PACKAGES = [
-    "python3-venv",
-    "python3.10-venv",
-    "python3.11-venv",
-    "python3.12-venv",
-]
+def _pip(*args: str) -> None:
+    subprocess.run([sys.executable, "-m", "pip", *args], check=True,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
-# URL for get-pip.py — used as a fallback to bootstrap pip without
-# requiring python3-venv on the target system.
-GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
+
+def _download_python(arch: str, dest_dir: str) -> None:
+    name = (f"cpython-{PYTHON_FULL}+{PYTHON_RELEASE}-{arch}-unknown-linux-gnu-"
+            "install_only_stripped.tar.gz")
+    url = ("https://github.com/astral-sh/python-build-standalone/releases/download/"
+           f"{PYTHON_RELEASE}/{name.replace('+', '%2B')}")
+    dest = os.path.join(dest_dir, f"{arch}.tar.gz")
+    logger.info("Downloading Python %s for %s", PYTHON_FULL, arch)
+    urllib.request.urlretrieve(url, dest)
+    if _sha256(dest) != PYTHON_SHA256[arch]:
+        raise OSError(f"Checksum mismatch for {name}; refusing to bundle it")
+
+
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _normalize_line_endings(paths: List[str]) -> None:
-    """Rewrite CRLF line endings to LF in each existing file in *paths*."""
+    """Git on Windows checks files out with CRLF, which breaks bash and shebangs."""
     for path in paths:
-        if not os.path.isfile(path):
-            continue
-        with open(path, "rb") as fh:
-            data = fh.read()
-        if b"\r\n" in data:
-            with open(path, "wb") as fh:
-                fh.write(data.replace(b"\r\n", b"\n"))
-
-
-def _download_debs(dest_dir: str) -> None:
-    """Download .deb packages into *dest_dir*.
-
-    Uses ``apt-get download`` which is available in the Debian-based Docker
-    build image.  Downloads each package individually so that missing packages
-    (e.g. python3.10-venv on a Bookworm host) don't block the others.
-    """
-    os.makedirs(dest_dir, exist_ok=True)
-
-    apt = ["apt-get"]
-    apt_tmp = None
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        apt_tmp = tempfile.mkdtemp(prefix="apt_state_")
-        for sub_dir in ("lists/partial", "cache/archives/partial"):
-            os.makedirs(os.path.join(apt_tmp, sub_dir))
-        apt += ["-o", f"Dir::State::Lists={apt_tmp}/lists",
-                "-o", f"Dir::Cache={apt_tmp}/cache"]
-
-    # Make sure the apt cache is up-to-date
-    subprocess.run([*apt, "update", "-qq"], check=False,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    downloaded = 0
-    for pkg in REQUIRED_DEB_PACKAGES:
-        result = subprocess.run(
-            [*apt, "download", pkg], cwd=dest_dir,
-            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        if result.returncode == 0:
-            downloaded += 1
-            logger.info("Downloaded deb: %s", pkg)
-        else:
-            logger.info("Skipped deb (not available in this repo): %s", pkg)
-
-    if apt_tmp:
-        shutil.rmtree(apt_tmp, ignore_errors=True)
-
-    deb_files = glob.glob(os.path.join(dest_dir, "*.deb"))
-    logger.info("Downloaded %d .deb files into bundle", len(deb_files))
-
-
-def _download_get_pip(dest_dir: str) -> None:
-    """Download get-pip.py into *dest_dir* for bootstrapping pip without venv."""
-    os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, "get-pip.py")
-
-    # Method 1: Use Python's urllib (always available in the Docker image)
-    try:
-        import urllib.request
-        logger.info("Downloading get-pip.py via urllib...")
-        urllib.request.urlretrieve(GET_PIP_URL, dest)
-        if os.path.isfile(dest) and os.path.getsize(dest) > 1000:
-            logger.info("Downloaded get-pip.py (%d bytes)", os.path.getsize(dest))
-            return
-    except Exception as exc:
-        logger.warning("urllib download failed: %s", exc)
-
-    # Method 2: Try curl/wget as fallback
-    for cmd in [["curl", "-sfL", "-o", dest, GET_PIP_URL],
-                ["wget", "-q", "-O", dest, GET_PIP_URL]]:
-        try:
-            subprocess.run(cmd, check=True, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE)
-            logger.info("Downloaded get-pip.py")
-            return
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            continue
-    logger.warning("Could not download get-pip.py — venv fallback won't work")
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                data = fh.read()
+            if b"\r\n" in data:
+                with open(path, "wb") as fh:
+                    fh.write(data.replace(b"\r\n", b"\n"))
 
 
 def build_offline_bundle(
-    source_dir: str = "opencanary/opencanary-master",
-    output_path: str = "offline_bundle/opencanary-offline.tar.gz",
-    python_versions: Optional[List[str]] = None,
-    platform: str = "manylinux2014_x86_64",
+    source_dir: str = DEFAULT_SOURCE,
+    output_path: Optional[str] = None,
+    arches: Optional[List[str]] = None,
 ) -> str:
-    """Build the offline installation bundle.
-
-    Steps:
-        1. Create temp staging directory
-        2. Copy OpenCanary source tree into staging/opencanary-src/
-        3. Run ``pip download`` to fetch wheels into staging/wheels/
-        4. Copy install.sh into staging root
-        5. Copy opencanary.service into staging root
-        6. Create .tar.gz archive from staging directory
-        7. Write archive to output_path
-
-    Args:
-        source_dir: Path to the OpenCanary source tree.
-        output_path: Destination path for the .tar.gz archive.
-        python_versions: Target Python versions for wheel compatibility.
-            Downloads wheels for each version so the bundle works on any.
-            Defaults to ["3.10", "3.11", "3.12"].
-        platform: Target platform tag for pip download.
-
-    Returns:
-        Absolute path to the created archive.
+    """Build the bundle and return its absolute path.
 
     Raises:
-        FileNotFoundError: If source_dir or setup.py not found.
-        subprocess.CalledProcessError: If pip download fails.
+        FileNotFoundError: If the OpenCanary source tree is missing.
+        ValueError: If an unknown architecture is requested.
+        subprocess.CalledProcessError: If pip fails.
+        OSError: If a download fails or a checksum does not match.
     """
-    if python_versions is None:
-        python_versions = ["3.10", "3.11", "3.12"]
-    # Validate source directory exists
-    if not os.path.isdir(source_dir):
-        raise FileNotFoundError(f"OpenCanary source directory not found: {source_dir}")
+    output_path = os.path.abspath(output_path or default_output())
+    arches = list(arches or ARCHES)
+    unknown = set(arches) - set(ARCHES)
+    if unknown:
+        raise ValueError(f"Unsupported architecture: {', '.join(sorted(unknown))}")
+    if not os.path.isfile(os.path.join(source_dir, "pyproject.toml")):
+        raise FileNotFoundError(f"pyproject.toml not found in: {source_dir}")
 
-    pyproject = os.path.join(source_dir, "pyproject.toml")
-    if not os.path.isfile(pyproject):
-        raise FileNotFoundError(f"pyproject.toml not found in source directory: {pyproject}")
+    packages = read_dependencies(source_dir)
+    scripts_dir = os.path.join(BASE_DIR, "scripts")
 
-    required_packages = read_dependencies(source_dir)
-    binary_packages, source_packages = _split_packages(required_packages)
+    with tempfile.TemporaryDirectory(prefix="opencanary_bundle_") as work:
+        staging = os.path.join(work, "bundle")
+        wheels = os.path.join(staging, "wheels")
+        pythons = os.path.join(staging, "python")
+        os.makedirs(wheels)
+        os.makedirs(pythons)
 
-    # Resolve paths for helper files relative to this script
-    scripts_dir = os.path.dirname(os.path.abspath(__file__))
-    install_sh = os.path.join(scripts_dir, "install.sh")
-    service_file = os.path.join(scripts_dir, "opencanary.service")
+        # Source-only packages and OpenCanary itself become wheels here, so the
+        # target never has to build anything.
+        _pip("wheel", "--no-deps", "--wheel-dir", wheels, *SOURCE_ONLY)
+        source = os.path.join(work, "opencanary-src")
+        shutil.copytree(source_dir, source, ignore=shutil.ignore_patterns(".git", "test"))
+        _normalize_line_endings(glob.glob(os.path.join(source, "bin", "*")))
+        _pip("wheel", "--no-deps", "--wheel-dir", wheels, source)
 
-    staging_dir = tempfile.mkdtemp(prefix="opencanary_bundle_")
-    try:
-        # 1. Copy OpenCanary source tree into staging/opencanary-src/
-        src_dest = os.path.join(staging_dir, "opencanary-src")
-        shutil.copytree(source_dir, src_dest)
+        for arch in arches:
+            _download_python(arch, pythons)
+            _pip("download", "--dest", wheels, "--find-links", wheels,
+                 "--only-binary=:all:", "--implementation", "cp",
+                 "--python-version", PYTHON_VERSION,
+                 "--platform", f"manylinux2014_{arch}",
+                 "--platform", f"manylinux_2_17_{arch}",
+                 *packages)
 
-        # 2. Run pip download to fetch wheels into staging/wheels/
-        #    Two passes: binary-only for C-extension packages, then allow source
-        #    for pure-Python packages that don't publish wheels.
-        wheels_dir = os.path.join(staging_dir, "wheels")
-        os.makedirs(wheels_dir, exist_ok=True)
+        with open(os.path.join(staging, PACKAGE_LIST_NAME), "w", newline="\n") as fh:
+            fh.write("\n".join(packages) + "\n")
+        for name in ("install.sh", "opencanary.service"):
+            shutil.copy2(os.path.join(scripts_dir, name), staging)
+        _normalize_line_endings([os.path.join(staging, n)
+                                 for n in ("install.sh", "opencanary.service")])
 
-        if binary_packages:
-            for pyver in python_versions:
-                pip_bin_cmd = [
-                    "pip",
-                    "download",
-                    "--dest", wheels_dir,
-                    "--platform", platform,
-                    "--python-version", pyver,
-                    "--only-binary=:all:",
-                ] + binary_packages
-                subprocess.run(pip_bin_cmd, check=True)
+        # Lets the installer detect a file damaged in transfer
+        files = sorted(os.path.relpath(os.path.join(root, f), staging).replace(os.sep, "/")
+                       for root, _, names in os.walk(staging) for f in names)
+        with open(os.path.join(staging, "SHA256SUMS"), "w", newline="\n") as fh:
+            for rel in files:
+                fh.write(f"{_sha256(os.path.join(staging, rel))}  {rel}\n")
 
-        if source_packages:
-            # Download pure-Python packages WITH their dependencies.
-            # We don't restrict platform/python-version here because these
-            # are pure-Python and work on any platform.
-            pip_src_cmd = [
-                "pip",
-                "download",
-                "--dest", wheels_dir,
-            ] + source_packages
-            subprocess.run(pip_src_cmd, check=True)
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        partial = output_path + ".partial"
+        with tarfile.open(partial, "w:gz", compresslevel=6) as tar:
+            for entry in sorted(os.listdir(staging)):
+                tar.add(os.path.join(staging, entry), arcname=entry)
+        os.replace(partial, output_path)  # never serve a half-written bundle
 
-            # Pre-build any .tar.gz source distributions into wheels so the
-            # air-gapped installer doesn't need build tools.
-            import glob as _glob
-            for sdist in _glob.glob(os.path.join(wheels_dir, "*.tar.gz")):
-                try:
-                    subprocess.run(
-                        ["pip", "wheel", "--no-deps", "--wheel-dir", wheels_dir, sdist],
-                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    )
-                    os.remove(sdist)  # Remove the .tar.gz, keep only the .whl
-                except subprocess.CalledProcessError:
-                    pass  # Keep the .tar.gz as fallback
-
-        subprocess.run(
-            ["pip", "download", "--dest", wheels_dir, "--no-deps",
-             # Pure-Python wheels only, so they install on any target version.
-             "--platform", "any", "--only-binary=:all:",
-             *CONDITIONAL_PACKAGES],
-            check=True,
-        )
-
-        # Also download pip and setuptools wheels so the manual venv
-        # bootstrap (get-pip.py --no-index --find-links) can find them.
-        pip_bootstrap_cmd = [
-            "pip", "download", "--dest", wheels_dir, "--no-deps",
-            "pip", *BUILD_BACKEND_PACKAGES, "wheel",
-        ]
-        try:
-            subprocess.run(pip_bootstrap_cmd, check=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except subprocess.CalledProcessError:
-            logger.warning("Could not download pip/setuptools wheels — "
-                           "get-pip.py will use its embedded copy")
-
-        # 2b. Download .deb packages for offline system dependency install
-        debs_dir = os.path.join(staging_dir, "debs")
-        try:
-            _download_debs(debs_dir)
-        except Exception as exc:
-            # Non-fatal — the installer will ask the user to install manually
-            logger.warning("Failed to download .deb packages: %s", exc)
-
-        # 2c. Download get-pip.py for bootstrapping pip without python3-venv
-        try:
-            _download_get_pip(staging_dir)
-        except Exception as exc:
-            logger.warning("Failed to download get-pip.py: %s", exc)
-
-        # 2d. Write the package list that install.sh installs from
-        with open(os.path.join(staging_dir, PACKAGE_LIST_NAME), "w", encoding="utf-8") as fh:
-            fh.write("\n".join(required_packages) + "\n")
-
-        # 3. Copy install.sh into staging root
-        if os.path.isfile(install_sh):
-            shutil.copy2(install_sh, os.path.join(staging_dir, "install.sh"))
-
-        # 4. Copy opencanary.service into staging root
-        if os.path.isfile(service_file):
-            shutil.copy2(service_file, os.path.join(staging_dir, "opencanary.service"))
-
-        # Git on Windows checks files out with CRLF, which breaks bash and
-        # shebang lines on the Linux target.
-        _normalize_line_endings([
-            os.path.join(staging_dir, "install.sh"),
-            os.path.join(staging_dir, "opencanary.service"),
-            *glob.glob(os.path.join(src_dest, "bin", "*")),
-        ])
-
-        # 5. Create .tar.gz archive
-        output_path_abs = os.path.abspath(output_path)
-        output_dir = os.path.dirname(output_path_abs)
-        os.makedirs(output_dir, exist_ok=True)
-
-        with tarfile.open(output_path_abs, "w:gz") as tar:
-            for entry in os.listdir(staging_dir):
-                entry_path = os.path.join(staging_dir, entry)
-                tar.add(entry_path, arcname=entry)
-
-        return output_path_abs
-
-    finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+    return output_path
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Build the OpenCanary offline installation bundle."
-    )
-    parser.add_argument(
-        "--source-dir",
-        default="opencanary/opencanary-master",
-        help="Path to the OpenCanary source tree (default: opencanary/opencanary-master)",
-    )
-    parser.add_argument(
-        "--output",
-        default="offline_bundle/opencanary-offline.tar.gz",
-        help="Output path for the bundle archive (default: offline_bundle/opencanary-offline.tar.gz)",
-    )
-    parser.add_argument(
-        "--python-version",
-        default="3.10,3.11,3.12",
-        help="Comma-separated target Python versions for wheel compatibility (default: 3.10,3.11,3.12)",
-    )
-    parser.add_argument(
-        "--platform",
-        default="manylinux2014_x86_64",
-        help="Target platform tag for pip download (default: manylinux2014_x86_64)",
-    )
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    parser = argparse.ArgumentParser(description="Build the OpenCanary offline bundle.")
+    parser.add_argument("--source-dir", default=DEFAULT_SOURCE)
+    parser.add_argument("--output", default=None, help=f"default: {default_output()}")
+    parser.add_argument("--arch", default=",".join(ARCHES), help="comma-separated")
     args = parser.parse_args()
-
     try:
-        result = build_offline_bundle(
-            source_dir=args.source_dir,
-            output_path=args.output,
-            python_versions=[v.strip() for v in args.python_version.split(",")],
-            platform=args.platform,
-        )
-        print(f"Bundle built successfully: {result}")
-    except FileNotFoundError as e:
-        print(f"Error: {e}")
-        exit(1)
+        print("Bundle built successfully:", build_offline_bundle(
+            args.source_dir, args.output, [a.strip() for a in args.arch.split(",")]))
     except subprocess.CalledProcessError as e:
-        print(f"Error: pip download failed with exit code {e.returncode}")
-        if e.stderr:
-            print(e.stderr)
-        exit(1)
+        print(f"Error: pip failed with exit code {e.returncode}\n{e.stderr}")
+        sys.exit(1)
+    except (OSError, ValueError) as e:
+        print(f"Error: {e}")
+        sys.exit(1)

@@ -756,7 +756,7 @@
                         <!-- ===== MANUAL TAB ===== -->
                         <div class="tab-pane fade" id="deploy-manual" role="tabpanel">
                             <div class="alert alert-secondary small py-2 mb-3">
-                                <i class="bi bi-info-circle me-1"></i><strong>Prerequisite:</strong> Python 3.8+ and pip must be installed on the target machine.
+                                <i class="bi bi-info-circle me-1"></i><strong>Prerequisite:</strong> Python 3.10+ and pip must be installed on the target machine.
                             </div>
 
                             <div class="mb-3">
@@ -809,9 +809,23 @@
                         <!-- ===== OFFLINE TAB ===== -->
                         <div class="tab-pane fade" id="deploy-offline" role="tabpanel">
                             <div class="alert alert-warning small py-2 mb-3">
-                                <i class="bi bi-exclamation-triangle me-1"></i><strong>Alpha</strong> — Tested on Ubuntu 24.04 LTS. For air-gapped devices with no internet access.
+                            For air-gapped hosts with no internet access. Needs root and glibc 2.17 or newer.
                             </div>
 
+                        <div class="mb-3">
+                            <label class="form-label small fw-semibold" for="distroSelect">Which Linux will the honeypot run on?</label>
+                            <select class="form-select form-select-sm" id="distroSelect" onchange="updateOfflineInstructions()">
+                                <option value="ubuntu">Ubuntu 22.04, 24.04, 26.04</option>
+                                <option value="debian">Debian 12, 13</option>
+                                <option value="rhel">Rocky / Alma / RHEL 8, 9 or CentOS Stream 9, 10</option>
+                                <option value="centos7">CentOS / RHEL 7</option>
+                                <option value="other">Other glibc Linux</option>
+                            </select>
+                            <div class="small text-muted mt-2" id="distroNotes"></div>
+                            <p class="small text-muted mb-1 mt-2">The bundle includes Python and every package for x86_64 and ARM64. The host needs no internet, python3 or package repository.</p>
+                            <p class="small mb-1">No network path to this server? <a href="{{ url_for('honeypot.offline_bundle_browser_download') }}">Download the bundle</a>, copy it and the config (saved as <code>opencanary.conf</code>) to the host, then run:</p>
+                            <pre class="small mb-0">mkdir oc && tar -xzf opencanary-offline.tar.gz -C oc && sudo bash oc/install.sh --config "$PWD/opencanary.conf"</pre>
+                        </div>
                             <div class="mb-3" id="offlineBundleStatus">
                                 <p class="small fw-semibold mb-1"><i class="bi bi-1-circle me-1 text-primary"></i>Build the offline bundle</p>
                                 <div id="offlineBundleReady" style="display:none;">
@@ -841,24 +855,14 @@
                                 </button>
                             </div>
 
-                            <div class="mb-3">
-                                <p class="small fw-semibold mb-1"><i class="bi bi-3-circle me-1 text-primary"></i>When prompted, press <kbd>p</kbd> to paste a new config</p>
-                                <p class="small text-muted mb-1">The installer will show the downloaded config and ask what to do. Press <kbd>p</kbd> then Enter to paste a replacement config.</p>
-                                <div class="config-block" style="font-size:0.8rem;padding:0.75rem;">
-                                    <pre class="mb-0" style="color:#e2e8f0;background:transparent;border:none;padding:0;margin:0;font-size:0.8rem;">  [Enter]  Keep this config and start the service
-  [e]      Open in a text editor (nano or vi)
-  [p]      Paste a replacement config  ← choose this</pre>
-                                </div>
-                            </div>
-
-                            <div class="mb-3">
-                                <p class="small fw-semibold mb-1"><i class="bi bi-4-circle me-1 text-primary"></i>Copy and paste this config (includes EOF)</p>
-                                <p class="small text-muted mb-1">Copy the block below and paste it into the terminal. The <code>EOF</code> at the end tells the installer you're done.</p>
+                        <div class="mb-3">
+                            <p class="small fw-semibold mb-1"><i class="bi bi-3-circle me-1 text-primary"></i>Optional: apply the services and ports you chose</p>
+                            <p class="small text-muted mb-1">Run this on the host after the command above. It replaces the config and restarts the honeypot.</p>
                                 <div class="config-block" style="font-size:0.8rem;max-height:200px;">
                                     <pre id="wizardConfigOffline" class="mb-0" style="color:#e2e8f0;background:transparent;border:none;padding:0;margin:0;font-size:0.8rem;"></pre>
                                 </div>
                                 <button type="button" class="btn btn-sm btn-outline-light mt-2" onclick="copyToClipboard('wizardConfigOffline', this)">
-                                    <i class="bi bi-clipboard me-1"></i>Copy Config + EOF
+                                    <i class="bi bi-clipboard me-1"></i>Copy command
                                 </button>
                             </div>
 
@@ -1014,9 +1018,7 @@ function initSetupWizard(data) {
     var dockerCompose = 'version: "3"\nservices:\n  opencanary:\n    image: thinkst/opencanary\n    restart: unless-stopped\n    network_mode: host\n    volumes:\n      - ./opencanary.conf:/etc/opencanaryd/opencanary.conf\n    environment:\n      - TZ=UTC';
     document.getElementById('wizardDocker').textContent = dockerCompose;
 
-    // Offline install command — single line so copy-paste works reliably
-    var offlineCmd = "mkdir -p /tmp/oc-install && curl -sfL -H 'X-Honeypot-Token: " + data.token + "' " + data.soc_url + "/api/v1/honeypot/offline/bundle | tar xz -C /tmp/oc-install && curl -sf -H 'X-Honeypot-Token: " + data.token + "' " + data.soc_url + "/api/v1/honeypot/offline/config -o /tmp/oc-install/opencanary.conf && cd /tmp/oc-install && bash install.sh --config opencanary.conf";
-    document.getElementById('wizardOfflineCmd').textContent = offlineCmd;
+    updateOfflineInstructions();
 
     // Config & API Key tab
     var tokenTab = document.getElementById('wizardTokenTab');
@@ -1034,6 +1036,26 @@ function initSetupWizard(data) {
     // Show the modal
     var modal = new bootstrap.Modal(document.getElementById('setupWizardModal'));
     modal.show();
+}
+
+function updateOfflineInstructions() {
+    var data = wizardState;
+    var distro = document.getElementById('distroSelect').value;
+    var notes = {
+        ubuntu: 'If ufw is on: sudo ufw allow <port>/tcp.',
+        debian: 'No firewall is enabled by default. If curl is missing, use the browser download. If sudo is missing, run the command as root without it.',
+        rhel: 'firewalld is usually on: sudo firewall-cmd --permanent --add-port=<port>/tcp && sudo firewall-cmd --reload. Cockpit and sshd may already hold ports you want to fake.',
+        centos7: 'End of life, supported on a best-effort basis. Open ports with firewall-cmd.',
+        other: 'Needs glibc 2.17 or newer and systemd. Alpine (musl) is not supported.'
+    };
+    document.getElementById('distroNotes').textContent = notes[distro] +
+        ' Port 22 is normally your real SSH server: move it or use another honeypot SSH port. SMB also needs Samba on the host.';
+    // Self-signed HTTPS is accepted unless TLS verification is switched on
+    var insecure = (data.soc_url || '').indexOf('https:') === 0 && !data.verify_tls ? 'k' : '';
+    var header = "-H 'X-Honeypot-Token: " + data.token + "' " + data.soc_url + "/api/v1/honeypot/offline/";
+    document.getElementById('wizardOfflineCmd').textContent =
+        "mkdir -p /tmp/oc-install && cd /tmp/oc-install && curl -sSfL" + insecure + " " + header + "bundle | tar -xz && curl -sSf" + insecure + " " +
+        header + "config -o opencanary.conf && sudo bash install.sh --config \"$PWD/opencanary.conf\"";
 }
 
 function regenerateConfig() {
@@ -1064,6 +1086,10 @@ function regenerateConfig() {
         }
     };
 
+    if (wizardState.soc_url.indexOf('https:') === 0 && !wizardState.verify_tls) {
+        config.logger.kwargs.handlers.webhook.verify = false;
+    }
+
     // Add enabled services from checkboxes
     document.querySelectorAll('.svc-check').forEach(function(cb) {
         var key = cb.value;
@@ -1091,7 +1117,8 @@ function regenerateConfig() {
     var tabCfg = document.getElementById('wizardConfigTab');
     if (tabCfg) tabCfg.textContent = configText;
     var offlineCfg = document.getElementById('wizardConfigOffline');
-    if (offlineCfg) offlineCfg.textContent = configText + "\nEOF";
+    if (offlineCfg) offlineCfg.textContent = "cd /tmp/oc-install && cat > opencanary.conf <<'EOF'\n" + configText +
+        "\nEOF\nsudo bash install.sh --yes --config \"$PWD/opencanary.conf\"";
 }
 
 function wizardNav(direction) {

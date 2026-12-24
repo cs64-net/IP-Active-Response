@@ -52,7 +52,10 @@ class JuniperMxClient(BaseDeviceClient):
     multiple prefix-lists with numeric suffixes.
     """
 
-    verify_identity = False  # set per device
+    # Set by clients.net_security.apply_security
+    verify_tls = False
+    verify_identity = False
+    legacy_ssh = False
 
     def __init__(self, host: str, port: int, username: str,
                  password: str,
@@ -114,7 +117,7 @@ class JuniperMxClient(BaseDeviceClient):
             JuniperMxError: If the SSH connection fails.
         """
         client = paramiko.SSHClient()
-        apply_host_key_policy(client, self.verify_identity)
+        apply_host_key_policy(client, self.verify_identity, self.legacy_ssh)
         try:
             client.connect(
                 hostname=self.host,
@@ -524,7 +527,7 @@ class JuniperMxClient(BaseDeviceClient):
         """
         try:
             ssh_client = paramiko.SSHClient()
-            apply_host_key_policy(ssh_client, self.verify_identity)
+            apply_host_key_policy(ssh_client, self.verify_identity, self.legacy_ssh)
             ssh_client.connect(
                 hostname=self.host,
                 port=self.port,

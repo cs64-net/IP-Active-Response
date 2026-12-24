@@ -4,6 +4,7 @@ Replaces the fire-and-forget PushEngine with a persistent queue-based approach
 that supports batching, per-device locking, controlled concurrency, and retries.
 """
 
+from clients.net_security import apply_security
 import json
 import logging
 import threading
@@ -31,7 +32,6 @@ def _create_pfsense_client(device: dict):
         host=device["hostname"],
         username=device["web_username"],
         password=device["web_password"],
-        verify_ssl=bool(device.get("verify_identity")),
         block_method=device.get("block_method", "null_route"),
     )
 
@@ -230,9 +230,7 @@ def _create_checkpoint_client(device: dict):
 def _with_tls_setting(factory):
     """Apply the device's certificate verification setting to its client."""
     def build(device: dict):
-        client = factory(device)
-        client.verify_identity = client.verify_ssl = bool(device.get("verify_identity"))
-        return client
+        return apply_security(factory(device), device)
     return build
 
 
@@ -814,12 +812,12 @@ class PushOrchestrator:
                 try:
                     from clients.pfsense_client import PfSenseClient
                     client = PfSenseClient(
-                        verify_ssl=bool(device.get("verify_identity")),
-                        host=device["hostname"],
+                                        host=device["hostname"],
                         username=device.get("web_username", ""),
                         password=device.get("web_password", ""),
                         block_method=block_method,
                     )
+                    apply_security(client, device)
                     client.remove_floating_rules(PFSENSE_ALIAS_NAME)
                     client.remove_alias(PFSENSE_ALIAS_NAME)
                     logger.info("Removed floating rules and alias for device %d", device_id)

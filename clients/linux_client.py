@@ -23,7 +23,10 @@ class LinuxClientError(Exception):
 class LinuxClient:
     """Client for managing IP blocks on Linux devices via SSH."""
 
-    verify_identity = False  # set per device
+    # Set by clients.net_security.apply_security
+    verify_tls = False
+    verify_identity = False
+    legacy_ssh = False
 
     def __init__(self, host: str, port: int, username: str,
                  password: str = None, key_path: str = None,
@@ -57,7 +60,7 @@ class LinuxClient:
             LinuxClientError: If connection fails.
         """
         client = paramiko.SSHClient()
-        apply_host_key_policy(client, self.verify_identity)
+        apply_host_key_policy(client, self.verify_identity, self.legacy_ssh)
         connect_kwargs = {
             "hostname": self.host,
             "port": self.port,

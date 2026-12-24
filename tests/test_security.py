@@ -4,7 +4,9 @@ import pytest
 from paramiko import RSAKey, SSHClient
 
 from clients.linux_client import LinuxClient
-from clients.net_security import apply_host_key_policy
+from clients.net_security import apply_host_key_policy, apply_security
+from scripts.build_offline_bundle import DEFAULT_SOURCE, read_dependencies
+from services.honeypot_manager import HoneypotManager
 from config import Config
 from conftest import PASSWORD, login, token
 from database import get_db, init_db
@@ -213,3 +215,28 @@ def test_honeypot_name_cannot_break_out_of_confirm(client):
         "name": "x');alert(1);//", "ip_address": "10.1.1.2", "csrf_token": csrf})
     page = client.get("/honeypot").data
     assert b"x\\u0027);alert(1)" in page and b"x&#39;);alert(1);//? This" not in page
+
+
+def test_connection_settings_apply_to_clients(client):
+    csrf = login(client)
+    device = type("D", (), {})
+    off = apply_security(device(), {})
+    assert not (off.verify_tls or off.verify_identity or off.legacy_ssh)
+    assert apply_security(device(), {"ssh_legacy": 1}).legacy_ssh
+    client.post("/settings/connection-security", data={"csrf_token": csrf, "verify_tls": "1",
+                                                      "ssh_legacy_algorithms": "1"})
+    on = apply_security(device(), {})
+    assert on.verify_tls and on.legacy_ssh and not on.verify_identity
+    client.post("/settings/connection-security", data={"csrf_token": csrf})
+    assert not apply_security(device(), {}).verify_tls
+
+
+def test_https_alerts_accept_self_signed_unless_verifying(app):
+    manager = HoneypotManager(db_path=Config.DATABASE_PATH)
+    config = manager.generate_instance_config({"name": "h", "services": []}, "t", "https://soc")
+    assert config["logger"]["kwargs"]["handlers"]["webhook"]["verify"] is False
+
+
+def test_bundle_dependencies_follow_pyproject():
+    packages = read_dependencies(DEFAULT_SOURCE)
+    assert "scapy" in packages and "twisted" in packages and "setuptools" in packages

@@ -896,6 +896,10 @@
                     <div id="wiz-setup-result" class="mt-3"></div>
                 </div>
             </div>
+            <div class="form-check mx-3 mb-2">
+                <input class="form-check-input" type="checkbox" id="wiz-ssh-legacy">
+                <label class="form-check-label small" for="wiz-ssh-legacy">Old SSH device: allow SHA-1 (ssh-rsa and SHA-1 key exchange)</label>
+            </div>
             <div class="modal-footer border-top border-opacity-10">
                 <button type="button" class="btn btn-secondary" id="wiz-back-btn" style="display:none">
                     <i class="bi bi-arrow-left me-1"></i>Back
@@ -1210,6 +1214,10 @@
                         <input type="hidden" name="verify_identity_present" value="1">
                         <input class="form-check-input" type="checkbox" name="verify_identity" value="1" id="verify-tls-{{ device.id }}" {{ 'checked' if device.verify_identity }}>
                         <label class="form-check-label small" for="verify-tls-{{ device.id }}">Verify device identity (trusted TLS certificate, pinned SSH host key). Leave off for self-signed devices.</label>
+                    </div>
+                    <div class="form-check mx-3 mb-3 {{ 'd-none' if device.device_type in ('pfsense', 'unifi', 'checkpoint') }}">
+                        <input class="form-check-input" type="checkbox" name="ssh_legacy" value="1" id="ssh-legacy-{{ device.id }}" {{ 'checked' if device.ssh_legacy }}>
+                        <label class="form-check-label small" for="ssh-legacy-{{ device.id }}">Allow legacy SHA-1 SSH (ssh-rsa and SHA-1 key exchange) for old devices</label>
                     </div>
                     {% endif %}
                     <div class="modal-footer border-top border-opacity-10">
@@ -1564,6 +1572,7 @@
         finishBtn.disabled = true;
 
         var payload = wizBuildPayload();
+        payload.ssh_legacy = document.getElementById('wiz-ssh-legacy').checked;
 
         fetch("{{ url_for('devices.validate_credentials') }}", {
             method: 'POST',
@@ -1623,6 +1632,7 @@
 
         // Build payload to add the device
         var payload = wizBuildPayload();
+        payload.ssh_legacy = document.getElementById('wiz-ssh-legacy').checked;
         payload.friendly_name = document.getElementById('wiz-friendly-name').value.trim();
         if (wizDeviceType === 'pfsense') {
             payload.block_method = document.getElementById('wiz-pf-block-method').value;

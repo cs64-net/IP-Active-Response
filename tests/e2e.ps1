@@ -24,14 +24,13 @@ docker run --rm --network ipar-net -v "${PWD}:/app" -v "${out}:/out" -w /app -e 
 & $lf "pot.sh" @'
 mkdir /b && tar -xzf /out/e2e-bundle.tar.gz -C /b && cp /out/e2e.conf /b/opencanary.conf && cd /b
 printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/systemctl; chmod +x /usr/local/bin/systemctl
-echo "" | bash install.sh --config opencanary.conf > /tmp/install.log 2>&1; echo "install rc=$?"
+bash install.sh --yes --config opencanary.conf > /tmp/install.log 2>&1; echo "install rc=$?"
 grep ERROR /tmp/install.log
-export VIRTUAL_ENV=/opt/opencanary/venv PATH=/opt/opencanary/venv/bin:$PATH
-opencanaryd --start > /dev/null 2>&1; echo "start rc=$?"
+(cd / && /opt/opencanary/venv/bin/python /opt/opencanary/venv/bin/twistd --nodaemon --pidfile= --python /opt/opencanary/venv/bin/opencanary.tac > /tmp/run.log 2>&1 &); echo "started"
 sleep 600
 '@
 docker run -d --name ipar-pot --network ipar-net -v "${out}:/out" oc-target:24.04 bash /out/pot.sh | Out-Null
-Start-Sleep 45
+Start-Sleep 90
 docker logs ipar-pot
 # Attacker: a fourth container touching the honeypot's HTTP service
 docker run --rm --network ipar-net ipar-test python -c "import urllib.request as u; print('attack status', u.urlopen('http://ipar-pot/index.html', timeout=10).status)"

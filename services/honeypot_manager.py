@@ -14,6 +14,8 @@ import secrets
 from datetime import datetime, timezone
 from typing import Optional
 
+from clients.net_security import global_settings
+from scripts.build_offline_bundle import default_output
 from database import get_db
 from services.blocklist_service import BlocklistService
 from services.rules_engine import RulesEngine, _write_audit_log
@@ -1193,6 +1195,10 @@ class HoneypotManager:
             },
         }
 
+        # A self-signed SOC certificate would otherwise make every alert fail
+        if soc_url.startswith("https://") and not global_settings()["verify_tls"]:
+            config["logger"]["kwargs"]["handlers"]["webhook"]["verify"] = False
+
         # Determine which services to enable
         services = instance.get("services", [])
         if isinstance(services, str):
@@ -1216,7 +1222,7 @@ class HoneypotManager:
         return config
 
     # Default bundle path (matches OFFLINE_BUNDLE_PATH in honeypot_routes.py)
-    _DEFAULT_BUNDLE_PATH = os.path.join("offline_bundle", "opencanary-offline.tar.gz")
+    _DEFAULT_BUNDLE_PATH = default_output()
 
     def get_offline_bundle_info(self, bundle_path: str = None) -> dict:
         """Check if the offline bundle exists and return metadata.

@@ -227,7 +227,7 @@ def create_app(config_class=Config):
     @app.cli.command("build-offline-bundle")
     @click.option(
         "--output",
-        default="offline_bundle/opencanary-offline.tar.gz",
+        default=None,
         help="Output path for the bundle archive.",
     )
     def cli_build_offline_bundle(output):

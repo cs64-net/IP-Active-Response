@@ -1,5 +1,6 @@
 """Reconciliation engine for detecting and correcting drift between desired and actual device state."""
 
+from clients.net_security import apply_security
 import json
 import logging
 import uuid
@@ -58,29 +59,29 @@ class ReconciliationEngine:
                 key_content=device.get("ssh_key"),
                 sudo_password=device.get("sudo_password"),
             )
-            client.verify_identity = bool(device.get("verify_identity"))
+            apply_security(client, device)
             return client.get_blackhole_routes()
 
         elif device_type == "pfsense" and block_method == "null_route":
             from clients.pfsense_client import PfSenseClient
 
             client = PfSenseClient(
-                verify_ssl=bool(device.get("verify_identity")),
                 host=device["hostname"],
                 username=device.get("web_username", ""),
                 password=device.get("web_password", ""),
             )
+            apply_security(client, device)
             return client.get_static_routes()
 
         elif device_type == "pfsense" and block_method == "floating_rule":
             from clients.pfsense_client import PfSenseClient
 
             client = PfSenseClient(
-                verify_ssl=bool(device.get("verify_identity")),
                 host=device["hostname"],
                 username=device.get("web_username", ""),
                 password=device.get("web_password", ""),
             )
+            apply_security(client, device)
             return client.get_alias_entries(PFSENSE_ALIAS_NAME)
 
         else:

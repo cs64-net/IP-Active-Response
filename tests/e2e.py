@@ -42,9 +42,7 @@ def setup():
                data={"name": "e2e", "ip_address": "10.50.0.5", "services": "http", "csrf_token": csrf()})
     token = re.search(r"hpt_[A-Za-z0-9_\-]+", html.unescape(r.text)).group(0)
     headers = {"X-Honeypot-Token": token}
-    r = s.post(f"{APP}/honeypot/offline/build", headers={"X-CSRF-Token": csrf()})
-    print("legacy build path:", r.status_code)
-    r = s.post(f"{APP}/api/v1/honeypot/offline/build", headers={"X-CSRF-Token": csrf()}, timeout=600)
+    r = s.post(f"{APP}/api/v1/honeypot/offline/build", headers={"X-CSRF-Token": csrf()}, timeout=900)
     print("build bundle from UI:", r.status_code, r.json().get("message"))
     bundle = requests.get(f"{APP}/api/v1/honeypot/offline/bundle", headers=headers, timeout=120)
     print("download bundle:", bundle.status_code, len(bundle.content))

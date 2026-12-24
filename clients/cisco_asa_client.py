@@ -33,7 +33,10 @@ class CiscoASAClient:
     must manually reference the object group in access rules.
     """
 
-    verify_identity = False  # set per device
+    # Set by clients.net_security.apply_security
+    verify_tls = False
+    verify_identity = False
+    legacy_ssh = False
 
     def __init__(self, host: str, port: int, username: str,
                  password: str, enable_password: str,
@@ -93,7 +96,7 @@ class CiscoASAClient:
             CiscoASAError: If connection or enable mode fails.
         """
         client = paramiko.SSHClient()
-        apply_host_key_policy(client, self.verify_identity)
+        apply_host_key_policy(client, self.verify_identity, self.legacy_ssh)
         try:
             client.connect(
                 hostname=self.host,

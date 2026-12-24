@@ -7,6 +7,7 @@ endpoints are added in subsequent tasks.
 
 import json
 import logging
+import threading
 from typing import Optional
 
 import os
@@ -14,7 +15,9 @@ import os
 from flask import Blueprint, flash, jsonify, redirect, render_template, request, send_file, url_for
 
 from auth import login_required
+from clients.net_security import global_settings
 from config import Config
+from scripts.build_offline_bundle import default_output
 from routes.api_routes import api_key_required
 from services.alert_forwarder import AlertForwarder
 from services.blocklist_service import BlocklistService
@@ -67,7 +70,8 @@ def _validate_honeypot_token() -> tuple:
 
 
 # ── Default bundle path ──
-OFFLINE_BUNDLE_PATH = os.path.join("offline_bundle", "opencanary-offline.tar.gz")
+OFFLINE_BUNDLE_PATH = default_output()
+_build_lock = threading.Lock()
 
 
 # ── Offline Endpoints ──
@@ -174,6 +178,8 @@ def offline_bundle_build():
     Auth: Session login (admin).
     Returns: JSON with success status and bundle info.
     """
+    if not _build_lock.acquire(blocking=False):
+        return jsonify({"success": False, "message": "A build is already running."}), 409
     try:
         from scripts.build_offline_bundle import build_offline_bundle
 
@@ -193,6 +199,19 @@ def offline_bundle_build():
     except Exception as e:
         logger.error("Bundle build failed: %s", e, exc_info=True)
         return jsonify({"success": False, "message": f"Build failed: {e}"}), 500
+    finally:
+        _build_lock.release()
+
+
+@honeypot_bp.route("/honeypot/offline/bundle.tar.gz")
+@login_required
+def offline_bundle_browser_download():
+    """Download the bundle from the browser, to carry to an isolated host."""
+    if not os.path.isfile(OFFLINE_BUNDLE_PATH):
+        flash("Build the offline bundle first.", "error")
+        return redirect(url_for("honeypot.index"))
+    return send_file(OFFLINE_BUNDLE_PATH, as_attachment=True,
+                     download_name="opencanary-offline.tar.gz")
 
 
 
@@ -423,6 +442,7 @@ def add_instance():
             "services": services,
             "soc_url": soc_url,
             "bundle_available": b_avail,
+            "verify_tls": global_settings()["verify_tls"],
         }
         return _render_honeypot_page(wizard_data=wizard_data)
     except ValueError as e:

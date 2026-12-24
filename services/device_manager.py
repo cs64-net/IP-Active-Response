@@ -789,7 +789,7 @@ class DeviceManager:
             "friendly_name", "ssh_key", "sudo_password",
             "enable_password", "group_name", "api_port",
             "cloud_credentials", "cloud_region", "cloud_resource_id",
-            "verify_identity",
+            "verify_identity", "ssh_legacy",
         }
         invalid = set(kwargs.keys()) - allowed
         if invalid:

@@ -35,6 +35,29 @@
 
 {% block content %}
 <!-- Application Settings -->
+<div class="card mb-4">
+    <div class="card-header fw-semibold"><i class="bi bi-shield-lock me-2"></i>Connection security</div>
+    <div class="card-body">
+        <p class="small text-muted">All off by default, which suits self-signed internal devices. Ticking a box applies it to every device; each device can also set its own in Edit Device.</p>
+        <form method="POST" action="{{ url_for('settings.update_connection_security') }}">
+            {% for name, label, help in [
+                ('verify_tls', 'Verify TLS certificates', 'Device web APIs must present a trusted certificate. Honeypot alerts and downloads over HTTPS are verified too.'),
+                ('verify_ssh_host_key', 'Verify SSH host keys', 'The first key seen is saved. A changed key is refused.'),
+                ('ssh_legacy_algorithms', 'Allow legacy SHA-1 SSH', 'Offers ssh-rsa and SHA-1 key exchange to old devices. Weaker: prefer the per-device option.')] %}
+            <div class="form-check form-switch mb-2">
+                <input class="form-check-input" type="checkbox" name="{{ name }}" value="1" id="{{ name }}" {{ 'checked' if settings.get(name) }}>
+                <label class="form-check-label" for="{{ name }}">{{ label }}</label>
+                <div class="small text-muted">{{ help }}</div>
+            </div>
+            {% endfor %}
+            <button type="submit" class="btn btn-primary btn-sm mt-2">Save</button>
+        </form>
+        <form method="POST" action="{{ url_for('settings.forget_ssh_host_keys') }}" class="mt-2" onsubmit="return confirm('Forget all saved SSH host keys?')">
+            <button type="submit" class="btn btn-outline-secondary btn-sm">Forget saved SSH host keys</button>
+        </form>
+    </div>
+</div>
+
 <div class="card settings-card mb-4">
     <div class="card-header">
         <h5 class="mb-0"><i class="bi bi-sliders me-2"></i>Application Settings</h5>

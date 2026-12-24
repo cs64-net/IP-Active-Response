@@ -1,5 +1,6 @@
 """Settings routes for app configuration and floating rule management."""
 
+from clients.net_security import GLOBAL_SETTINGS, apply_security, forget_host_keys
 import logging
 import threading
 
@@ -50,7 +51,8 @@ def index():
             row = conn.execute(
                 "SELECT monitor_interval, default_block_method, protected_ranges, "
                 "concurrency_limit, max_retry_attempts, retry_backoff_base, "
-                "reconciliation_interval, audit_retention_days "
+                "reconciliation_interval, audit_retention_days, "
+                "verify_tls, verify_ssh_host_key, ssh_legacy_algorithms "
                 "FROM app_settings WHERE id = 1"
             ).fetchone()
             settings = dict(row) if row else defaults
@@ -118,6 +120,28 @@ def update():
         flash("An unexpected error occurred while saving settings.", "error")
 
     return redirect(url_for("settings.index"))
+
+@settings_bp.route("/settings/connection-security", methods=["POST"])
+@login_required
+def update_connection_security():
+    """Save the global TLS / SSH options (unchecked boxes are off)."""
+    values = [1 if request.form.get(name) else 0 for name in GLOBAL_SETTINGS]
+    with get_db(Config.DATABASE_PATH) as conn:
+        conn.execute(
+            f"UPDATE app_settings SET {', '.join(f'{n} = ?' for n in GLOBAL_SETTINGS)} WHERE id = 1",
+            values,
+        )
+    flash("Connection security settings saved.")
+    return redirect(url_for("settings.index"))
+
+
+@settings_bp.route("/settings/forget-host-keys", methods=["POST"])
+@login_required
+def forget_ssh_host_keys():
+    forget_host_keys()
+    flash("Saved SSH host keys removed.")
+    return redirect(url_for("settings.index"))
+
 
 @settings_bp.route("/settings/engine-config")
 @login_required
@@ -313,11 +337,11 @@ def create_floating_rule(device_id):
 
         # Create pfSense client and execute
         client = PfSenseClient(
-            verify_ssl=bool(device.get("verify_identity")),
             host=device["hostname"],
             username=device.get("web_username", ""),
             password=device.get("web_password", ""),
         )
+        apply_security(client, device)
         client.ensure_alias_exists(ALIAS_NAME, blocked_ips)
         client.create_floating_rule(ALIAS_NAME)
 
@@ -445,11 +469,11 @@ def setup_device(device_id):
                 blocklist = blocklist_service.get_blocklist()
                 blocked_ips = [entry["ip_address"] for entry in blocklist]
                 client = PfSenseClient(
-                    verify_ssl=bool(device.get("verify_identity")),
                     host=device["hostname"],
                     username=device.get("web_username", ""),
                     password=device.get("web_password", ""),
                 )
+                apply_security(client, device)
                 client.ensure_alias_exists(ALIAS_NAME, blocked_ips)
                 client.create_floating_rule(ALIAS_NAME)
                 steps.append({"step": "Floating Rules", "success": True, "message": f"Floating rules created with {len(blocked_ips)} IP(s)."})
@@ -512,11 +536,11 @@ def switch_block_method(device_id):
         steps = []
 
         client = PfSenseClient(
-            verify_ssl=bool(device.get("verify_identity")),
             host=device["hostname"],
             username=device.get("web_username", ""),
             password=device.get("web_password", ""),
         )
+        apply_security(client, device)
 
         if old_method == "floating_rule" and new_method == "null_route":
             if cleanup_old:

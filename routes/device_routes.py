@@ -1,5 +1,6 @@
 """Device management routes for adding, editing, removing, and testing devices."""
 
+from clients.net_security import apply_security
 import logging
 
 from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
@@ -369,6 +370,9 @@ def add_device_json():
         else:
             return jsonify({"success": False, "message": "Invalid device type."}), 400
 
+        if data.get("ssh_legacy"):
+            dm.update_device(device["id"], ssh_legacy=1)
+
         # Trigger full blocklist sync for the new device
         engine = RulesEngine(db_path=db_path)
         operation_id = engine.onboard_device(device["id"])
@@ -408,6 +412,7 @@ def edit_device(device_id):
 
     if request.form.get("verify_identity_present"):
         fields["verify_identity"] = 1 if request.form.get("verify_identity") else 0
+        fields["ssh_legacy"] = 1 if request.form.get("ssh_legacy") else 0
 
     try:
         dm.update_device(device_id, **fields)
@@ -568,6 +573,7 @@ def validate_credentials():
 
             from clients.pfsense_client import PfSenseClient, PfSenseError
             client = PfSenseClient(host=hostname, username=username, password=password)
+            apply_security(client, data)
             try:
                 client.login(timeout=10)
                 return jsonify({"success": True, "message": "Login successful — credentials are valid."})
@@ -588,6 +594,7 @@ def validate_credentials():
             from clients.linux_client import LinuxClient, LinuxClientError
             client = LinuxClient(host=hostname, port=port, username=username,
                                  password=password, key_content=ssh_key)
+            apply_security(client, data)
             try:
                 ssh = client._get_ssh_client()
                 ssh.close()
