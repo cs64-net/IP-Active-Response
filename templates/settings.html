@@ -58,6 +58,17 @@
     </div>
 </div>
 
+<div class="card mb-4">
+    <div class="card-header fw-semibold"><i class="bi bi-bug me-2"></i>Honeypot server address</div>
+    <div class="card-body">
+        <p class="small text-muted">The address honeypots use to download their installer and send alerts. Set this if you reach this GUI through a proxy. Leave blank to use the address in your browser.</p>
+        <form method="POST" action="{{ url_for('settings.update_honeypot_server') }}" class="d-flex gap-2">
+            <input type="text" class="form-control" name="honeypot_server_url" value="{{ settings.get('honeypot_server_url') or '' }}" placeholder="http://192.168.1.10:8000" style="max-width:26rem">
+            <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </form>
+    </div>
+</div>
+
 <div class="card settings-card mb-4">
     <div class="card-header">
         <h5 class="mb-0"><i class="bi bi-sliders me-2"></i>Application Settings</h5>

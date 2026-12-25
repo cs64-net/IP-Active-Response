@@ -39,7 +39,7 @@ class HoneypotManager:
         self.alert_forwarder = alert_forwarder
 
     def register_instance(self, name: str, ip_address: str, services: list,
-                          ports: Optional[dict] = None) -> dict:
+                          ports: Optional[dict] = None, server_url: str = "") -> dict:
         """Register a new honeypot instance.
 
         Generates a unique API token, stores the SHA-256 hash, and creates
@@ -79,9 +79,9 @@ class HoneypotManager:
 
             cursor = conn.execute(
                 """INSERT INTO honeypot_instances
-                   (name, ip_address, services, token_hash, token_prefix, service_ports)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (name, ip_address, services_json, token_hash, token_prefix, json.dumps(ports or {})),
+                   (name, ip_address, services, token_hash, token_prefix, service_ports, server_url)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (name, ip_address, services_json, token_hash, token_prefix, json.dumps(ports or {}), server_url),
             )
             instance_id = cursor.lastrowid
 
@@ -1177,6 +1177,7 @@ class HoneypotManager:
             "ip_address": row["ip_address"],
             "services": services,
             "service_ports": json.loads(row["service_ports"] or "{}"),
+            "server_url": row["server_url"] or "",
             "token_prefix": row["token_prefix"],
             "registered_at": row["registered_at"],
             "last_alert_at": last_alert_at,

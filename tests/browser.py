@@ -39,6 +39,8 @@ with sync_playwright() as p:
     expect(page.locator("#hpError")).to_contain_text("name")
     page.fill("#hpName", "browser-pot")
     page.fill("#hpIp", "10.9.0.1")
+    page.click("#hpWizard summary")
+    page.fill("#hpServer", "10.77.0.5:8000")
     page.screenshot(path="/out/wizard1.png")
     page.click("#hpNext")
     assert page.locator(".hp-svc.on").count() == 0, "nothing selected by default"
@@ -48,6 +50,8 @@ with sync_playwright() as p:
     page.screenshot(path="/out/wizard2.png")
     page.click("#hpNext")
     expect(page.locator("#hpCmd")).to_contain_text("--yes --config")
+    expect(page.locator("#hpCmd")).to_contain_text("http://10.77.0.5:8000/api/v1/honeypot/offline/config")
+    assert "http://10.77.0.5:8000/api/v1/honeypot/alert" in page.locator("#hpConf").text_content()
     config = page.locator("#hpConf").text_content()
     assert '"ssh.enabled"' in config and "ftp" not in config and "http.enabled" not in config, config
     page.screenshot(path="/out/wizard3.png")

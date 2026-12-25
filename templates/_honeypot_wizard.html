@@ -47,6 +47,17 @@
                     <option value="centos7">CentOS / RHEL 7</option>
                     <option value="other">Other glibc Linux</option>
                   </select></div>
+                <div class="col-12"><details>
+                  <summary class="small text-muted">Advanced</summary>
+                  <label class="form-label small fw-semibold mt-2" for="hpServer">Server address the honeypot connects to</label>
+                  <input class="form-control" id="hpServer" placeholder="{{ server_default }}" autocomplete="off">
+                  <div class="form-text">Leave blank to use <code>{{ server_default }}</code>
+                    ({{ 'from Settings' if server_from_setting else 'the address you are browsing on' }}).
+                    Enter this server's real IP if you are connected through a proxy.</div>
+                </details></div>
+                {% if not server_from_setting and ('//localhost' in server_default or '//127.' in server_default) %}
+                <div class="col-12"><div class="alert alert-warning small py-2 mb-0">You are browsing on a local address that a honeypot cannot reach. Set the server address under Advanced.</div></div>
+                {% endif %}
               </div>
             </section>
 
@@ -60,7 +71,8 @@
 
             <section class="hp-pane">
               <h5 class="fw-bold">Install on the host</h5>
-              <p class="small text-muted" id="hpDistroNote"></p>
+              <p class="small text-muted mb-1" id="hpDistroNote"></p>
+              <p class="small">The honeypot will connect to <code id="hpServerUsed"></code></p>
               <div class="alert alert-danger small py-2 d-none" id="hpNoBundle">
                 The offline bundle has not been built yet.
                 <button type="button" class="btn btn-sm btn-light ms-2" onclick="buildOfflineBundle(this)">Build it now</button></div>
@@ -240,6 +252,7 @@ function copyText(id, btn) {
             'bundle | tar -xz && curl -sSf' + insecure + ' ' + header + 'config -o opencanary.conf && sudo bash install.sh --yes --config "$PWD/opencanary.conf"';
         $('hpConf').textContent = JSON.stringify(data.config, null, 4);
         $('hpToken').textContent = data.token;
+        $('hpServerUsed').textContent = data.soc_url;
         $('hpDistroNote').textContent = NOTES[$('hpDistro').value];
         $('hpNoBundle').classList.toggle('d-none', data.bundle_available);
     }
@@ -269,7 +282,7 @@ function copyText(id, btn) {
         fetch("{{ url_for('honeypot.add_instance') }}", {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({name: $('hpName').value.trim(), ip_address: $('hpIp').value.trim(), services: ports})
+            body: JSON.stringify({name: $('hpName').value.trim(), ip_address: $('hpIp').value.trim(), services: ports, server_url: $('hpServer').value.trim()})
         })
             .then(function(r) { return r.json(); })
             .then(function(data) {

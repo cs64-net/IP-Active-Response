@@ -7,6 +7,7 @@ from clients.linux_client import LinuxClient
 from clients.net_security import apply_host_key_policy, apply_security
 from scripts.build_offline_bundle import DEFAULT_SOURCE, read_dependencies
 from services.honeypot_manager import HoneypotManager
+from services.server_address import normalize_server_url
 from config import Config
 from conftest import PASSWORD, login, token
 from database import get_db, init_db
@@ -273,3 +274,48 @@ def test_connection_status_and_dashboard_tab(client):
     removed = client.post("/honeypot/unblock/203.0.113.50/32",
                           headers={"X-CSRF-Token": csrf, "X-Requested-With": "XMLHttpRequest"})
     assert removed.get_json()["success"]
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("192.168.0.61", "http://192.168.0.61:8000"), ("192.168.0.61:9000", "http://192.168.0.61:9000"),
+    ("https://soc.lan", "https://soc.lan"), ("http://soc.lan:8000/", "http://soc.lan:8000"),
+    ("fd00::5", "http://[fd00::5]:8000"), ("", ""),
+])
+def test_server_address_normalised(value, expected):
+    assert normalize_server_url(value, "https://proxy.example/") == expected
+
+
+@pytest.mark.parametrize("value", [
+    "1.2.3.4; reboot", "$(id)", "http://a b", "ftp://h", "http://h/path", "http://u@h",
+    "h:99999", "h'x", "a`id`", "[fe80::1%;x]",
+])
+def test_unsafe_server_address_rejected(value):
+    with pytest.raises(ValueError):
+        normalize_server_url(value, "http://x:8000/")
+
+
+def test_server_address_precedence(client):
+    csrf = login(client)
+
+    def register(name, ip, **extra):
+        return client.post("/honeypot/instances/add", headers={"X-CSRF-Token": csrf},
+                           json={"name": name, "ip_address": ip, "services": {"ssh": 2222}, **extra}).get_json()
+
+    def served(data):
+        config = client.get("/api/v1/honeypot/offline/config",
+                            headers={"X-Honeypot-Token": data["token"]}).get_json()
+        return config["logger"]["kwargs"]["handlers"]["webhook"]["url"]
+
+    def central(value):
+        client.post("/settings/honeypot-server", data={"csrf_token": csrf, "honeypot_server_url": value})
+
+    assert register("s-browser", "10.4.0.1")["soc_url"] == "http://localhost"
+    central("10.20.0.1:8000")
+    from_setting = register("s-central", "10.4.0.2")
+    override = register("s-override", "10.4.0.3", server_url="10.30.0.1:8000")
+    assert from_setting["soc_url"] == "http://10.20.0.1:8000"
+    assert served(from_setting).startswith("http://10.20.0.1:8000/")
+    assert override["soc_url"] == "http://10.30.0.1:8000"
+    assert served(override).startswith("http://10.30.0.1:8000/")
+    assert register("s-bad", "10.4.0.4", server_url="x;id")["success"] is False
+    central("")

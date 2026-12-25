@@ -12,6 +12,7 @@ from database import get_db
 from services.blocklist_service import BlocklistService
 from services.device_manager import DeviceManager
 from services.rules_engine import RulesEngine
+from services.server_address import normalize_server_url
 from services.status_monitor import StatusMonitor
 from clients.pfsense_client import PfSenseClient
 
@@ -52,7 +53,7 @@ def index():
                 "SELECT monitor_interval, default_block_method, protected_ranges, "
                 "concurrency_limit, max_retry_attempts, retry_backoff_base, "
                 "reconciliation_interval, audit_retention_days, "
-                "verify_tls, verify_ssh_host_key, ssh_legacy_algorithms "
+                "verify_tls, verify_ssh_host_key, ssh_legacy_algorithms, honeypot_server_url "
                 "FROM app_settings WHERE id = 1"
             ).fetchone()
             settings = dict(row) if row else defaults
@@ -132,6 +133,21 @@ def update_connection_security():
             values,
         )
     flash("Connection security settings saved.")
+    return redirect(url_for("settings.index"))
+
+
+@settings_bp.route("/settings/honeypot-server", methods=["POST"])
+@login_required
+def update_honeypot_server():
+    """Save the address honeypots use to reach this server (blank = browser address)."""
+    try:
+        url = normalize_server_url(request.form.get("honeypot_server_url", ""), request.host_url)
+    except ValueError as e:
+        flash(str(e), "error")
+        return redirect(url_for("settings.index"))
+    with get_db(Config.DATABASE_PATH) as conn:
+        conn.execute("UPDATE app_settings SET honeypot_server_url = ? WHERE id = 1", (url,))
+    flash(f"Honeypot server address saved: {url}" if url else "Honeypot server address cleared.")
     return redirect(url_for("settings.index"))
 
 

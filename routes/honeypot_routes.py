@@ -23,6 +23,7 @@ from routes.api_routes import api_key_required
 from services.alert_forwarder import AlertForwarder
 from services.blocklist_service import BlocklistService
 from services.honeypot_manager import HoneypotManager
+from services.server_address import configured_server_url, normalize_server_url
 from services.rules_engine import _write_audit_log
 
 logger = logging.getLogger(__name__)
@@ -139,7 +140,7 @@ def offline_config_download():
             return error_response
 
         raw_token = request.headers.get("X-Honeypot-Token", "").strip()
-        soc_url = request.url_root.rstrip("/")
+        soc_url = instance.get("server_url") or configured_server_url() or request.url_root.rstrip("/")
 
         honeypot_manager = _get_honeypot_manager()
         config = honeypot_manager.generate_instance_config(instance, raw_token, soc_url)
@@ -387,7 +388,10 @@ def _render_honeypot_page(**extra_context):
         logger.error("Error fetching offline bundle info: %s", e)
         bundle_info = {"available": False, "size_bytes": None, "last_built": None, "path": ""}
 
+    central = configured_server_url()
     ctx = dict(
+        server_default=central or request.host_url.rstrip("/"),
+        server_from_setting=bool(central),
         instances=instances,
         alerts=alerts_data["alerts"],
         alerts_total=alerts_data["total"],
@@ -441,10 +445,15 @@ def add_instance():
     if len(used) != len(set(used)):
         return bad("Two services use the same port.")
 
+    try:
+        override = normalize_server_url(str(data.get("server_url") or ""), request.host_url)
+    except ValueError as e:
+        return bad(str(e))
+
     manager = _get_honeypot_manager()
     try:
-        result = manager.register_instance(name, ip_address, list(ports), ports)
-        soc_url = request.host_url.rstrip("/")
+        result = manager.register_instance(name, ip_address, list(ports), ports, server_url=override)
+        soc_url = override or configured_server_url() or request.host_url.rstrip("/")
         return jsonify({
             "success": True,
             "id": result["id"],
