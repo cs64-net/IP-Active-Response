@@ -38,7 +38,8 @@ class HoneypotManager:
         self.rules_engine = RulesEngine(db_path=db_path)
         self.alert_forwarder = alert_forwarder
 
-    def register_instance(self, name: str, ip_address: str, services: list) -> dict:
+    def register_instance(self, name: str, ip_address: str, services: list,
+                          ports: Optional[dict] = None) -> dict:
         """Register a new honeypot instance.
 
         Generates a unique API token, stores the SHA-256 hash, and creates
@@ -78,9 +79,9 @@ class HoneypotManager:
 
             cursor = conn.execute(
                 """INSERT INTO honeypot_instances
-                   (name, ip_address, services, token_hash, token_prefix)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (name, ip_address, services_json, token_hash, token_prefix),
+                   (name, ip_address, services, token_hash, token_prefix, service_ports)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (name, ip_address, services_json, token_hash, token_prefix, json.dumps(ports or {})),
             )
             instance_id = cursor.lastrowid
 
@@ -1029,6 +1030,56 @@ class HoneypotManager:
                 for row in rows
             ]
 
+    def get_blocked_summary(self) -> list:
+        """One entry per honeypot-blocked IP: who reported it, how, and device status."""
+        summary = {}
+        for row in self.get_blocked_ips():
+            item = summary.setdefault(row["ip_address"], {
+                "ip_address": row["ip_address"], "honeypots": [], "services": [],
+                "lateral_movement": False, "port_scanner": False,
+            })
+            for key, value in (("honeypots", row["instance_name"]), ("services", row["service_name"])):
+                if value and value not in item[key]:
+                    item[key].append(value)
+            item["lateral_movement"] |= row["lateral_movement"]
+            item["port_scanner"] |= row["port_scanner"]
+
+        with get_db(self.db_path) as conn:
+            for ip, item in summary.items():
+                seen = conn.execute(
+                    "SELECT COUNT(*) AS hits, MIN(received_at) AS first, MAX(received_at) AS last"
+                    " FROM honeypot_alerts WHERE attacker_ip = ?", (ip,)).fetchone()
+                item.update(hits=seen["hits"], first_seen=seen["first"], last_seen=seen["last"])
+                latest = conn.execute(
+                    "SELECT raw_payload FROM honeypot_alerts WHERE attacker_ip = ?"
+                    " ORDER BY id DESC LIMIT 1", (ip,)).fetchone()
+                item["detail"] = self._describe(latest["raw_payload"] if latest else None)
+                entry = conn.execute(
+                    "SELECT id FROM block_entries WHERE ip_address = ?", (ip,)).fetchone()
+                item["blocked"] = entry is not None
+                item["push_statuses"] = [dict(r) for r in conn.execute(
+                    "SELECT COALESCE(NULLIF(d.friendly_name, ''), d.hostname) AS device, p.status"
+                    " FROM push_statuses p JOIN managed_devices d ON d.id = p.device_id"
+                    " WHERE p.block_entry_id = ?", (entry["id"],))] if entry else []
+        return sorted(summary.values(), key=lambda i: i["last_seen"] or "", reverse=True)
+
+    @staticmethod
+    def _describe(raw_payload) -> str:
+        """Short description of an alert. Attempted passwords are left out."""
+        try:
+            data = json.loads(raw_payload)
+            logdata = data.get("logdata") or {}
+            parts = []
+            if data.get("dst_port") not in (None, -1):
+                parts.append(f"port {data['dst_port']}")
+            if logdata.get("USERNAME"):
+                parts.append(f"tried user '{str(logdata['USERNAME'])[:60]}'")
+            if logdata.get("PATH"):
+                parts.append(f"requested {str(logdata['PATH'])[:80]}")
+            return ", ".join(parts)
+        except (TypeError, ValueError, AttributeError):
+            return ""
+
     def get_stats(self) -> dict:
         """Return summary statistics for the honeypot system.
 
@@ -1125,33 +1176,24 @@ class HoneypotManager:
             "name": row["name"],
             "ip_address": row["ip_address"],
             "services": services,
+            "service_ports": json.loads(row["service_ports"] or "{}"),
             "token_prefix": row["token_prefix"],
             "registered_at": row["registered_at"],
             "last_alert_at": last_alert_at,
             "alert_count": row["alert_count"],
             "status": status,
         }
-    # Default service definitions for OpenCanary config generation
+    # Extra settings per service. Only selected services appear in a config.
     _SERVICE_DEFAULTS = {
-        "ssh": {
-            "ssh.enabled": True,
-            "ssh.port": 22,
-            "ssh.version": "SSH-2.0-OpenSSH_5.1p1 Debian-4",
-        },
-        "ftp": {
-            "ftp.enabled": True,
-            "ftp.port": 21,
-            "ftp.banner": "FTP server ready",
-        },
-        "http": {
-            "http.enabled": True,
-            "http.port": 80,
-            "http.banner": "Apache/2.2.22 (Ubuntu)",
-            "http.skin": "nasLogin",
-        },
+        "ssh": {"ssh.version": "SSH-2.0-OpenSSH_5.1p1 Debian-4"},
+        "ftp": {"ftp.banner": "FTP server ready"},
+        "http": {"http.banner": "Apache/2.2.22 (Ubuntu)", "http.skin": "nasLogin"},
     }
-
-    _DEFAULT_SERVICES = ["ssh", "ftp", "http"]
+    SERVICE_PORTS = {
+        "ssh": 2222, "ftp": 21, "http": 80, "https": 443, "telnet": 23, "rdp": 3389,
+        "vnc": 5900, "smb": 445, "mysql": 3306, "mssql": 1433, "redis": 6379,
+        "httpproxy": 8080, "git": 9418, "snmp": 161, "tftp": 69, "sip": 5060,
+    }
 
     def generate_instance_config(self, instance: dict, raw_token: str, soc_url: str) -> dict:
         """Generate an opencanary.conf dict for a specific instance.
@@ -1199,25 +1241,15 @@ class HoneypotManager:
         if soc_url.startswith("https://") and not global_settings()["verify_tls"]:
             config["logger"]["kwargs"]["handlers"]["webhook"]["verify"] = False
 
-        # Determine which services to enable
-        services = instance.get("services", [])
-        if isinstance(services, str):
-            try:
-                services = json.loads(services)
-            except (json.JSONDecodeError, TypeError):
-                services = []
-
-        if not services:
-            services = self._DEFAULT_SERVICES
-
-        # Add service configuration entries
-        for svc in services:
-            svc_lower = svc.strip().lower() if isinstance(svc, str) else str(svc).lower()
-            if svc_lower in self._SERVICE_DEFAULTS:
-                config.update(self._SERVICE_DEFAULTS[svc_lower])
-            else:
-                # For services without specific defaults, just enable them
-                config[f"{svc_lower}.enabled"] = True
+        ports = instance.get("service_ports") or {}
+        for svc in instance.get("services") or []:
+            svc = str(svc).strip().lower()
+            if svc not in self.SERVICE_PORTS:
+                continue
+            config[f"{svc}.enabled"] = True
+            if svc != "smb":
+                config[f"{svc}.port"] = ports.get(svc, self.SERVICE_PORTS[svc])
+            config.update(self._SERVICE_DEFAULTS.get(svc, {}))
 
         return config
 

@@ -564,6 +564,10 @@ def init_db(db_path=None):
             if column not in existing:
                 conn.execute(f"ALTER TABLE app_settings ADD COLUMN {column} INTEGER DEFAULT 0")
 
+        cursor = conn.execute("PRAGMA table_info(honeypot_instances)")
+        if "service_ports" not in {row[1] for row in cursor.fetchall()}:
+            conn.execute("ALTER TABLE honeypot_instances ADD COLUMN service_ports TEXT DEFAULT '{}'")
+
         # Seed default admin user if not exists
         existing = conn.execute(
             "SELECT id FROM users WHERE username = ?",

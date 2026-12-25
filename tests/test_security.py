@@ -140,14 +140,6 @@ def test_saved_secrets_not_in_html(client):
     assert csrf
 
 
-def test_honeypot_wizard_cannot_break_out_of_script(client):
-    csrf = login(client)
-    response = client.post("/honeypot/instances/add", data={
-        "name": "</script><script>alert(1)</script>", "ip_address": "10.1.1.1",
-        "csrf_token": csrf})
-    assert b"</script><script>alert(1)" not in response.data
-
-
 def test_every_ssh_client_checks_host_keys():
     for path in glob.glob("clients/*_client.py"):
         assert "AutoAddPolicy" not in open(path, encoding="utf-8").read(), path
@@ -211,11 +203,9 @@ def test_identity_setting_can_be_toggled(client):
 
 def test_honeypot_name_cannot_break_out_of_confirm(client):
     csrf = login(client)
-    client.post("/honeypot/instances/add", data={
-        "name": "x');alert(1);//", "ip_address": "10.1.1.2", "csrf_token": csrf})
+    assert add_honeypot(client, csrf, "x');alert(1);//", "10.1.1.2", {"ssh": 2222}).get_json()["success"]
     page = client.get("/honeypot").data
     assert b"x\\u0027);alert(1)" in page and b"x&#39;);alert(1);//? This" not in page
-
 
 def test_connection_settings_apply_to_clients(client):
     csrf = login(client)
@@ -240,3 +230,46 @@ def test_https_alerts_accept_self_signed_unless_verifying(app):
 def test_bundle_dependencies_follow_pyproject():
     packages = read_dependencies(DEFAULT_SOURCE)
     assert "scapy" in packages and "twisted" in packages and "setuptools" in packages
+
+
+def add_honeypot(client, csrf, name, ip, services):
+    return client.post("/honeypot/instances/add", headers={"X-CSRF-Token": csrf},
+                       json={"name": name, "ip_address": ip, "services": services})
+
+
+def test_config_contains_only_selected_services(client):
+    csrf = login(client)
+    data = add_honeypot(client, csrf, "only-ssh", "10.3.0.1", {"ssh": 2022}).get_json()
+    enabled = [k for k in data["config"] if k.endswith(".enabled")]
+    assert enabled == ["ssh.enabled"] and data["config"]["ssh.port"] == 2022
+    served = client.get("/api/v1/honeypot/offline/config",
+                        headers={"X-Honeypot-Token": data["token"]}).get_json()
+    assert served == data["config"]
+
+
+@pytest.mark.parametrize("ip,services", [
+    ("nope", {"ssh": 22}), ("10.3.0.2", {}), ("10.3.0.2", {"bogus": 1}),
+    ("10.3.0.2", {"ssh": 70000}), ("10.3.0.2", {"ssh": 80, "http": 80}),
+])
+def test_bad_registration_rejected(client, ip, services):
+    assert add_honeypot(client, login(client), "bad", ip, services).status_code == 400
+
+
+def test_connection_status_and_dashboard_tab(client):
+    csrf = login(client)
+    data = add_honeypot(client, csrf, "trap", "10.3.0.3", {"ftp": 21}).get_json()
+    status = f"/honeypot/instances/{data['id']}/status"
+    assert client.get(status).get_json()["connected"] is False
+    token_header = {"X-Honeypot-Token": data["token"]}
+    client.post("/api/v1/honeypot/alert", json={"logtype": 1001, "src_host": ""}, headers=token_header)
+    assert client.get(status).get_json()["connected"] is True
+    client.post("/api/v1/honeypot/alert", headers=token_header, json={
+        "logtype": 2000, "src_host": "203.0.113.50", "dst_port": 21,
+        "logdata": {"USERNAME": "root", "PASSWORD": "SECRET-GUESS"}})
+    response = client.get("/api/dashboard/honeypot")
+    entry = next(e for e in response.get_json()["blocked"] if e["ip_address"] == "203.0.113.50/32")
+    assert entry["honeypots"] == ["trap"] and entry["services"] == ["ftp"] and entry["blocked"]
+    assert entry["detail"] == "port 21, tried user 'root'" and b"SECRET-GUESS" not in response.data
+    removed = client.post("/honeypot/unblock/203.0.113.50/32",
+                          headers={"X-CSRF-Token": csrf, "X-Requested-With": "XMLHttpRequest"})
+    assert removed.get_json()["success"]

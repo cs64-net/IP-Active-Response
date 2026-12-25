@@ -101,31 +101,39 @@ if [[ "${ASSUME_YES}" == false && -t 0 ]]; then
 fi
 "${VENV}/bin/python" -m json.tool "${CONFIG_DEST}" >/dev/null || fail 7 "${CONFIG_DEST} is not valid JSON."
 
-# ── Warnings about things only the host can provide ──
-"${VENV}/bin/python" - "${CONFIG_DEST}" <<'PY'
+# ── Check ports and host-provided tools ──
+"${VENV}/bin/python" - "${CONFIG_DEST}" <<'PY' || fail 7 "No honeypot service can start. Free a port or choose other ports, then rerun."
 import json, shutil, socket, sys
 
-config = json.load(open(sys.argv[1]))
-tcp = ("ssh", "ftp", "http", "https", "telnet", "mysql", "mssql", "vnc", "rdp",
-       "redis", "git", "httpproxy", "mongodb")
-for name in tcp:
-    if not config.get(f"{name}.enabled"):
-        continue
+path = sys.argv[1]
+config = json.load(open(path))
+udp = ("snmp", "tftp", "sip")
+services = ("ssh", "ftp", "http", "https", "telnet", "mysql", "mssql", "vnc", "rdp",
+            "redis", "git", "httpproxy", "mongodb") + udp
+skipped = False
+for name in services:
     port = config.get(f"{name}.port")
-    if not port:
+    if not config.get(f"{name}.enabled") or not port:
         continue
-    with socket.socket() as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    kind = socket.SOCK_DGRAM if name in udp else socket.SOCK_STREAM
+    with socket.socket(socket.AF_INET, kind) as sock:
+        if kind == socket.SOCK_STREAM:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(("0.0.0.0", int(port)))
         except OSError:
-            print(f"[WARN] Port {port} is already in use, so the {name} honeypot will not start. "
-                  f"Move the real service or change {name}.port.")
-if config.get("smb.enabled") and not shutil.which("smbd"):
-    print("[WARN] SMB is enabled but Samba is not installed. The bundle cannot supply it; "
-          "install Samba from your distro media and see the OpenCanary SMB guide.")
-path = "/usr/sbin:/sbin:/usr/bin:/bin"
-if config.get("portscan.enabled") and not shutil.which("iptables-legacy", path=path):
+            config[f"{name}.enabled"] = False
+            skipped = True
+            print(f"[WARN] Port {port} is already in use: the {name} honeypot is turned OFF. "
+                  f"Free the port or change {name}.port in {path}, then: systemctl restart opencanary")
+if skipped:
+    json.dump(config, open(path, "w"), indent=4)
+    if not any(v is True for k, v in config.items() if k.endswith(".enabled")):
+        sys.exit(1)
+tools = "/usr/sbin:/sbin:/usr/bin:/bin"
+if config.get("smb.enabled") and not shutil.which("smbd", path=tools):
+    print("[WARN] SMB is enabled but Samba is not installed. The bundle cannot supply it.")
+if config.get("portscan.enabled") and not shutil.which("iptables-legacy", path=tools):
     print("[WARN] Port scan detection needs iptables-legacy, which is not installed.")
 PY
 

@@ -9,6 +9,7 @@ from config import Config
 from database import get_db
 from services.blocklist_service import BlocklistService
 from services.device_manager import DeviceManager
+from services.honeypot_manager import HoneypotManager
 from services.status_monitor import StatusMonitor
 
 logger = logging.getLogger(__name__)
@@ -189,6 +190,14 @@ def api_dashboard():
         "devices": safe_devices,
         "blocklist": blocklist_data,
     })
+
+@dashboard_bp.route("/api/dashboard/honeypot")
+@login_required
+def api_honeypot_blocked():
+    """IPs blocked by honeypot detections, for the dashboard tab."""
+    manager = HoneypotManager(db_path=Config.DATABASE_PATH)
+    return jsonify({"blocked": manager.get_blocked_summary()})
+
 
 @dashboard_bp.route("/api/dashboard/clear-stats", methods=["POST"])
 @login_required

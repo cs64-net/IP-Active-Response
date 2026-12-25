@@ -1,0 +1,310 @@
+<style>
+    #hpWizard .modal-content { background:#15181e; border:1px solid rgba(255,255,255,.08); border-radius:1.25rem; overflow:hidden; }
+    .hp-rail { background:linear-gradient(170deg,#312e81,#1e1b4b 60%,#15181e); padding:1.75rem 1.25rem; }
+    .hp-rail li { list-style:none; display:flex; align-items:center; gap:.75rem; padding:.55rem 0; color:rgba(255,255,255,.45); font-size:.9rem; }
+    .hp-rail li span { width:1.9rem; height:1.9rem; border-radius:50%; display:grid; place-items:center; border:1px solid rgba(255,255,255,.25); font-weight:700; font-size:.8rem; }
+    .hp-rail li.active { color:#fff; } .hp-rail li.active span { background:#6366f1; border-color:#6366f1; }
+    .hp-rail li.done { color:#a7f3d0; } .hp-rail li.done span { background:#10b981; border-color:#10b981; color:#fff; }
+    .hp-pane { display:none; } .hp-pane.active { display:block; }
+    .hp-svc { border:1px solid rgba(255,255,255,.1); border-radius:.85rem; padding:.7rem .8rem; cursor:pointer; transition:.15s; height:100%; }
+    .hp-svc:hover { border-color:#6366f1; transform:translateY(-2px); }
+    .hp-svc.on { border-color:#6366f1; background:rgba(99,102,241,.16); }
+    .hp-code { background:#0b0d11; border:1px solid rgba(255,255,255,.08); border-radius:.6rem; padding:.75rem; font-size:.78rem; white-space:pre-wrap; word-break:break-all; max-height:220px; overflow:auto; color:#e2e8f0; margin-bottom:.4rem; }
+    .hp-radar { width:7rem; height:7rem; border-radius:50%; margin:1rem auto; position:relative; border:2px solid rgba(99,102,241,.25); display:grid; place-items:center; font-size:2rem; }
+    .hp-radar.scanning::before { content:""; position:absolute; inset:-2px; border-radius:50%; border:3px solid transparent; border-top-color:#818cf8; animation:hp-spin 1s linear infinite; }
+    .hp-radar.ok { border-color:#10b981; background:rgba(16,185,129,.15); }
+    @keyframes hp-spin { to { transform:rotate(360deg); } }
+</style>
+
+<div class="modal fade" id="hpWizard" tabindex="-1" aria-labelledby="hpTitle" aria-hidden="true" data-bs-backdrop="static">
+  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="row g-0 flex-grow-1" style="min-height:0">
+        <div class="col-md-3 hp-rail d-none d-md-block">
+          <h5 class="text-white mb-4" id="hpTitle"><i class="bi bi-bug me-2"></i>New honeypot</h5>
+          <ul class="ps-0" id="hpRail">
+            <li><span>1</span>Details</li><li><span>2</span>Services</li>
+            <li><span>3</span>Install</li><li><span>4</span>Connect</li>
+          </ul>
+        </div>
+        <div class="col-md-9 d-flex flex-column" style="max-height:85vh">
+          <div class="p-4 overflow-auto flex-grow-1">
+            <button type="button" class="btn-close btn-close-white float-end" data-bs-dismiss="modal" aria-label="Close"></button>
+
+            <section class="hp-pane">
+              <h5 class="fw-bold">Where is the honeypot?</h5>
+              <p class="text-muted small">A decoy machine on your network. Anything that touches it gets blocked.</p>
+              <div class="row g-3">
+                <div class="col-md-6"><label class="form-label small fw-semibold" for="hpName">Name</label>
+                  <input class="form-control form-control-lg" id="hpName" maxlength="64" placeholder="dmz-decoy-1" autocomplete="off"></div>
+                <div class="col-md-6"><label class="form-label small fw-semibold" for="hpIp">IP address</label>
+                  <input class="form-control form-control-lg" id="hpIp" placeholder="10.0.0.50" autocomplete="off"></div>
+                <div class="col-12"><label class="form-label small fw-semibold" for="hpDistro">Linux distribution</label>
+                  <select class="form-select" id="hpDistro">
+                    <option value="ubuntu">Ubuntu 22.04, 24.04, 26.04</option>
+                    <option value="debian">Debian 12, 13</option>
+                    <option value="rhel">Rocky / Alma / RHEL 8, 9 or CentOS Stream 9, 10</option>
+                    <option value="centos7">CentOS / RHEL 7</option>
+                    <option value="other">Other glibc Linux</option>
+                  </select></div>
+              </div>
+            </section>
+
+            <section class="hp-pane">
+              <h5 class="fw-bold">Which services should it fake?</h5>
+              <p class="text-muted small">Nothing is selected by default. Only what you pick goes into the config.</p>
+              <div class="row g-2" id="hpServices"></div>
+              <div class="alert alert-warning small py-2 mt-3 mb-0 d-none" id="hpSshWarn">
+                Your real SSH server normally uses port 22. If it does on this host, the installer skips the SSH honeypot. Use another port, or move the real SSH server first.</div>
+            </section>
+
+            <section class="hp-pane">
+              <h5 class="fw-bold">Install on the host</h5>
+              <p class="small text-muted" id="hpDistroNote"></p>
+              <div class="alert alert-danger small py-2 d-none" id="hpNoBundle">
+                The offline bundle has not been built yet.
+                <button type="button" class="btn btn-sm btn-light ms-2" onclick="buildOfflineBundle(this)">Build it now</button></div>
+              <ul class="nav nav-pills small mb-3">
+                <li class="nav-item"><button type="button" class="nav-link active" data-bs-toggle="pill" data-bs-target="#hpTabScript">Install command</button></li>
+                <li class="nav-item"><button type="button" class="nav-link" data-bs-toggle="pill" data-bs-target="#hpTabCopy">No network to server</button></li>
+                <li class="nav-item"><button type="button" class="nav-link" data-bs-toggle="pill" data-bs-target="#hpTabDocker">Docker</button></li>
+                <li class="nav-item"><button type="button" class="nav-link" data-bs-toggle="pill" data-bs-target="#hpTabPip">pip</button></li>
+                <li class="nav-item"><button type="button" class="nav-link" data-bs-toggle="pill" data-bs-target="#hpTabKey">Token</button></li>
+              </ul>
+              <div class="tab-content">
+                <div class="tab-pane fade show active" id="hpTabScript">
+                  <p class="small mb-1">Paste into a terminal on the honeypot. It fetches the bundle and your config, then installs. No internet, python3 or packages needed.</p>
+                  <pre class="hp-code" id="hpCmd"></pre>
+                  <button type="button" class="btn btn-sm btn-outline-light" data-copy="hpCmd"><i class="bi bi-clipboard me-1"></i>Copy</button>
+                </div>
+                <div class="tab-pane fade" id="hpTabCopy">
+                  <p class="small mb-2">Download both files, copy them to the host, then run the command in the same folder.</p>
+                  <a class="btn btn-sm btn-primary me-2" href="{{ url_for('honeypot.offline_bundle_browser_download') }}"><i class="bi bi-download me-1"></i>Bundle</a>
+                  <button type="button" class="btn btn-sm btn-primary" id="hpSaveConf"><i class="bi bi-download me-1"></i>opencanary.conf</button>
+                  <pre class="hp-code mt-2" id="hpUsb">mkdir oc && tar -xzf opencanary-offline.tar.gz -C oc && sudo bash oc/install.sh --yes --config "$PWD/opencanary.conf"</pre>
+                  <button type="button" class="btn btn-sm btn-outline-light" data-copy="hpUsb"><i class="bi bi-clipboard me-1"></i>Copy</button>
+                </div>
+                <div class="tab-pane fade" id="hpTabDocker">
+                  <p class="small mb-1">Save the config as <code>opencanary.conf</code> (below) next to this <code>docker-compose.yml</code>, then run <code>docker compose up -d</code>.</p>
+                  <pre class="hp-code" id="hpCompose">services:
+  opencanary:
+    image: thinkst/opencanary
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./opencanary.conf:/etc/opencanaryd/opencanary.conf</pre>
+                  <button type="button" class="btn btn-sm btn-outline-light" data-copy="hpCompose"><i class="bi bi-clipboard me-1"></i>Copy</button>
+                </div>
+                <div class="tab-pane fade" id="hpTabPip">
+                  <p class="small mb-1">Needs internet and Python 3.10+. Save the config to <code>/etc/opencanaryd/opencanary.conf</code>, then:</p>
+                  <pre class="hp-code" id="hpPip">pip install opencanary
+opencanaryd --start</pre>
+                  <button type="button" class="btn btn-sm btn-outline-light" data-copy="hpPip"><i class="bi bi-clipboard me-1"></i>Copy</button>
+                </div>
+                <div class="tab-pane fade" id="hpTabKey">
+                  <p class="small mb-1">API token. It is shown only now.</p>
+                  <pre class="hp-code" id="hpToken"></pre>
+                  <button type="button" class="btn btn-sm btn-outline-light" data-copy="hpToken"><i class="bi bi-clipboard me-1"></i>Copy</button>
+                </div>
+              </div>
+              <details class="mt-3"><summary class="small text-muted">View the config this honeypot will use</summary>
+                <pre class="hp-code mt-2" id="hpConf"></pre>
+                <button type="button" class="btn btn-sm btn-outline-light" data-copy="hpConf"><i class="bi bi-clipboard me-1"></i>Copy</button>
+              </details>
+            </section>
+
+            <section class="hp-pane text-center">
+              <div class="hp-radar scanning" id="hpRadar"><i class="bi bi-broadcast-pin" id="hpRadarIcon"></i></div>
+              <h5 class="fw-bold" id="hpWaitTitle">Waiting for the honeypot to connect</h5>
+              <p class="small text-muted" id="hpWaitText">This turns green when the installed honeypot sends its first message. You can close this window; the instance stays registered.</p>
+            </section>
+          </div>
+          <div class="border-top border-secondary border-opacity-25 p-3 d-flex align-items-center gap-2">
+            <span class="small text-danger me-auto" id="hpError"></span>
+            <button type="button" class="btn btn-outline-secondary" id="hpBack">Back</button>
+            <button type="button" class="btn btn-primary px-4" id="hpNext">Next</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+function buildOfflineBundle(btn) {
+    var original = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Building (a few minutes)';
+    fetch('/api/v1/honeypot/offline/build', {method: 'POST'})
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            if (!data.success) throw new Error(data.message);
+            btn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Built';
+            var warning = document.getElementById('hpNoBundle');
+            if (warning) warning.classList.add('d-none');
+        })
+        .catch(function(err) {
+            btn.disabled = false;
+            btn.innerHTML = original;
+            alert('Build failed: ' + err.message);
+        });
+}
+
+function copyText(id, btn) {
+    var text = document.getElementById(id).textContent;
+    var done = function() {
+        var original = btn.innerHTML;
+        btn.innerHTML = '<i class="bi bi-check-lg me-1"></i>Copied';
+        setTimeout(function() { btn.innerHTML = original; }, 1500);
+    };
+    // navigator.clipboard only exists on HTTPS and localhost
+    if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(done);
+        return;
+    }
+    var area = document.createElement('textarea');
+    area.value = text;
+    btn.parentNode.appendChild(area);
+    area.select();
+    document.execCommand('copy');
+    area.remove();
+    done();
+}
+
+(function() {
+    var SERVICES = [
+        ['ssh', 'SSH', 2222, 'terminal'], ['http', 'Web login', 80, 'globe'], ['https', 'HTTPS', 443, 'lock'],
+        ['ftp', 'FTP', 21, 'folder'], ['telnet', 'Telnet', 23, 'terminal-dash'], ['rdp', 'RDP', 3389, 'display'],
+        ['vnc', 'VNC', 5900, 'pc-display'], ['smb', 'SMB (needs Samba)', 445, 'hdd-network'],
+        ['mysql', 'MySQL', 3306, 'database'], ['mssql', 'MSSQL', 1433, 'database-fill'], ['redis', 'Redis', 6379, 'lightning'],
+        ['httpproxy', 'HTTP proxy', 8080, 'shuffle'], ['git', 'Git', 9418, 'git'], ['snmp', 'SNMP', 161, 'activity'],
+        ['tftp', 'TFTP', 69, 'file-arrow-up'], ['sip', 'SIP', 5060, 'telephone']
+    ];
+    var NOTES = {
+        ubuntu: 'If ufw is on, allow the ports: sudo ufw allow <port>/tcp',
+        debian: 'No firewall is on by default. If curl or sudo is missing, use "No network to server" or run as root.',
+        rhel: 'firewalld is usually on: sudo firewall-cmd --permanent --add-port=<port>/tcp && sudo firewall-cmd --reload',
+        centos7: 'End of life, best effort only. Open ports with firewall-cmd.',
+        other: 'Needs glibc 2.17 or newer and systemd. Alpine (musl) is not supported.'
+    };
+    var $ = function(id) { return document.getElementById(id); };
+    var modalEl = $('hpWizard');
+    var panes = modalEl.querySelectorAll('.hp-pane');
+    var step = 0, instance = null, timer = null;
+
+    $('hpServices').innerHTML = SERVICES.map(function(s) {
+        return '<div class="col-6 col-lg-3"><div class="hp-svc" data-svc="' + s[0] + '" tabindex="0" role="checkbox" aria-checked="false">' +
+            '<div class="d-flex align-items-center gap-2 mb-2"><i class="bi bi-' + s[3] + '"></i><span class="small fw-semibold">' + s[1] + '</span></div>' +
+            '<input type="number" min="1" max="65535" class="form-control form-control-sm" value="' + s[2] + '" aria-label="' + s[1] + ' port"></div></div>';
+    }).join('');
+
+    function selected() {
+        var ports = {};
+        modalEl.querySelectorAll('.hp-svc.on').forEach(function(tile) {
+            ports[tile.dataset.svc] = parseInt(tile.querySelector('input').value, 10);
+        });
+        return ports;
+    }
+    function sshWarning() { $('hpSshWarn').classList.toggle('d-none', selected().ssh !== 22); }
+    function toggle(e) {
+        var tile = e.target.closest('.hp-svc');
+        if (!tile || e.target.tagName === 'INPUT') return;
+        tile.classList.toggle('on');
+        tile.setAttribute('aria-checked', tile.classList.contains('on'));
+        sshWarning();
+    }
+    $('hpServices').addEventListener('click', toggle);
+    $('hpServices').addEventListener('keydown', function(e) {
+        if ((e.key === ' ' || e.key === 'Enter') && e.target.classList.contains('hp-svc')) { e.preventDefault(); toggle(e); }
+    });
+    $('hpServices').addEventListener('input', sshWarning);
+
+    function show(n) {
+        step = n;
+        panes.forEach(function(p, i) { p.classList.toggle('active', i === n); });
+        $('hpRail').querySelectorAll('li').forEach(function(li, i) {
+            li.className = i === n ? 'active' : (i < n ? 'done' : '');
+        });
+        $('hpError').textContent = '';
+        // Once registered, the details can no longer change
+        $('hpBack').classList.toggle('d-none', n === 0 || n === 2);
+        $('hpNext').textContent = ['Next', 'Create honeypot', 'Next: check connection', 'Finish'][n];
+        if (n === 3) { poll(); } else { clearTimeout(timer); }
+    }
+
+    function fill(data) {
+        instance = data;
+        var insecure = data.soc_url.indexOf('https:') === 0 && !data.verify_tls ? 'k' : '';
+        var header = "-H 'X-Honeypot-Token: " + data.token + "' " + data.soc_url + '/api/v1/honeypot/offline/';
+        $('hpCmd').textContent = 'mkdir -p /tmp/oc-install && cd /tmp/oc-install && curl -sSfL' + insecure + ' ' + header +
+            'bundle | tar -xz && curl -sSf' + insecure + ' ' + header + 'config -o opencanary.conf && sudo bash install.sh --yes --config "$PWD/opencanary.conf"';
+        $('hpConf').textContent = JSON.stringify(data.config, null, 4);
+        $('hpToken').textContent = data.token;
+        $('hpDistroNote').textContent = NOTES[$('hpDistro').value];
+        $('hpNoBundle').classList.toggle('d-none', data.bundle_available);
+    }
+
+    function poll() {
+        clearTimeout(timer);
+        fetch('/honeypot/instances/' + instance.id + '/status')
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                if (step !== 3) return;
+                if (data.connected) {
+                    $('hpRadar').className = 'hp-radar ok';
+                    $('hpRadarIcon').className = 'bi bi-check-lg text-success';
+                    $('hpWaitTitle').textContent = 'Connected';
+                    $('hpWaitText').textContent = instance.name + ' is reporting to this server.';
+                } else {
+                    timer = setTimeout(poll, 3000);
+                }
+            })
+            .catch(function() { timer = setTimeout(poll, 5000); });
+    }
+
+    function create() {
+        var ports = selected();
+        if (!Object.keys(ports).length) { $('hpError').textContent = 'Select at least one service.'; return; }
+        $('hpNext').disabled = true;
+        fetch("{{ url_for('honeypot.add_instance') }}", {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({name: $('hpName').value.trim(), ip_address: $('hpIp').value.trim(), services: ports})
+        })
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                if (!data.success) { $('hpError').textContent = data.message; return; }
+                fill(data);
+                show(2);
+            })
+            .catch(function() { $('hpError').textContent = 'Request failed. Reload the page and try again.'; })
+            .finally(function() { $('hpNext').disabled = false; });
+    }
+
+    $('hpNext').addEventListener('click', function() {
+        if (step === 0) {
+            if (!$('hpName').value.trim() || !$('hpIp').value.trim()) { $('hpError').textContent = 'Enter a name and an IP address.'; return; }
+            show(1);
+        } else if (step === 1) { create(); }
+        else if (step === 2) { show(3); }
+        else { bootstrap.Modal.getInstance(modalEl).hide(); }
+    });
+    $('hpBack').addEventListener('click', function() { show(step - 1); });
+    modalEl.querySelectorAll('[data-copy]').forEach(function(btn) {
+        btn.addEventListener('click', function() { copyText(btn.dataset.copy, btn); });
+    });
+    $('hpSaveConf').addEventListener('click', function() {
+        var link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([$('hpConf').textContent], {type: 'application/json'}));
+        link.download = 'opencanary.conf';
+        link.click();
+        URL.revokeObjectURL(link.href);
+    });
+    // Refresh the instance list once a honeypot has been created
+    modalEl.addEventListener('hidden.bs.modal', function() {
+        clearTimeout(timer);
+        if (instance) window.location.reload();
+    });
+    show(0);
+})();
+</script>

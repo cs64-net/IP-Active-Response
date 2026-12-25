@@ -5,6 +5,7 @@ blocked IPs, and configuring honeypot settings. Webhook and API
 endpoints are added in subsequent tasks.
 """
 
+import ipaddress
 import json
 import logging
 import threading
@@ -397,7 +398,6 @@ def _render_honeypot_page(**extra_context):
         settings=settings,
         offline_bundle_info=bundle_info,
         search=search or "",
-        wizard_data=None,
     )
     ctx.update(extra_context)
     return render_template("honeypot.html", **ctx)
@@ -413,45 +413,65 @@ def index():
 @honeypot_bp.route("/honeypot/instances/add", methods=["POST"])
 @login_required
 def add_instance():
-    """Register a new honeypot instance and show setup wizard with generated config."""
-    name = request.form.get("name", "").strip()
-    ip_address = request.form.get("ip_address", "").strip()
-    services_raw = request.form.get("services", "").strip()
+    """Register a honeypot from the setup wizard.
 
-    if not name or not ip_address:
-        flash("Instance name and IP address are required.", "error")
-        return redirect(url_for("honeypot.index"))
+    JSON body: {"name", "ip_address", "services": {"ssh": 2222, ...}}
+    """
+    def bad(message):
+        return jsonify({"success": False, "message": message}), 400
 
-    # Parse comma-separated services list
-    services = [s.strip() for s in services_raw.split(",") if s.strip()] if services_raw else []
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    ip_address = str(data.get("ip_address") or "").strip()
+    ports = data.get("services")
+
+    if not name or len(name) > 64:
+        return bad("Enter a name of up to 64 characters.")
+    try:
+        ip_address = str(ipaddress.ip_address(ip_address))
+    except ValueError:
+        return bad("Enter a valid IP address.")
+    if not isinstance(ports, dict) or not ports:
+        return bad("Select at least one service.")
+    if any(s not in HoneypotManager.SERVICE_PORTS or type(p) is not int or not 0 < p < 65536
+           for s, p in ports.items()):
+        return bad("Each service needs a port between 1 and 65535.")
+    udp = {"snmp", "tftp", "sip"}
+    used = [(s in udp, p) for s, p in ports.items()]
+    if len(used) != len(set(used)):
+        return bad("Two services use the same port.")
 
     manager = _get_honeypot_manager()
     try:
-        result = manager.register_instance(name, ip_address, services)
-        raw_token = result["token"]
+        result = manager.register_instance(name, ip_address, list(ports), ports)
         soc_url = request.host_url.rstrip("/")
-        try:
-            b_info = manager.get_offline_bundle_info()
-            b_avail = b_info.get("available", False) if b_info else False
-        except Exception:
-            b_avail = False
-        wizard_data = {
+        return jsonify({
+            "success": True,
+            "id": result["id"],
             "name": name,
-            "ip_address": ip_address,
-            "token": raw_token,
-            "services": services,
+            "token": result["token"],
             "soc_url": soc_url,
-            "bundle_available": b_avail,
+            "config": manager.generate_instance_config(
+                manager.get_instance(result["id"]), result["token"], soc_url),
+            "bundle_available": os.path.isfile(OFFLINE_BUNDLE_PATH),
             "verify_tls": global_settings()["verify_tls"],
-        }
-        return _render_honeypot_page(wizard_data=wizard_data)
+        })
     except ValueError as e:
-        flash(str(e), "error")
+        return bad(str(e))
     except Exception as e:
         logger.error("Error registering honeypot instance '%s': %s", name, e)
-        flash("An unexpected error occurred while registering the instance.", "error")
+        return jsonify({"success": False, "message": "Could not register the honeypot."}), 500
 
-    return redirect(url_for("honeypot.index"))
+
+@honeypot_bp.route("/honeypot/instances/<int:instance_id>/status")
+@login_required
+def instance_status(instance_id):
+    """Whether the honeypot has reported in yet (polled by the wizard)."""
+    try:
+        instance = _get_honeypot_manager().get_instance(instance_id)
+    except ValueError:
+        return jsonify({"success": False, "message": "Not found."}), 404
+    return jsonify({"success": True, "connected": instance["last_alert_at"] is not None})
 
 
 @honeypot_bp.route("/honeypot/instances/<int:instance_id>/delete", methods=["POST"])
@@ -574,10 +594,15 @@ def test_syslog():
 def unblock_ip(ip_address):
     """Remove a honeypot-blocked IP from the blocklist and honeypot_block_entries."""
     manager = _get_honeypot_manager()
+    ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
     try:
         manager.unblock_ip(ip_address)
+        if ajax:
+            return jsonify({"success": True})
         flash(f"IP {ip_address} has been unblocked.")
     except ValueError as e:
+        if ajax:
+            return jsonify({"success": False, "message": str(e)}), 400
         flash(str(e), "error")
     except Exception as e:
         logger.error("Error unblocking honeypot IP %s: %s", ip_address, e)

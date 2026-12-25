@@ -1,0 +1,78 @@
+<div class="tab-pane fade" id="tabHoneypot" role="tabpanel">
+    <div class="card blocklist-card mb-4">
+        <div class="card-header d-flex justify-content-between align-items-center py-3">
+            <h5 class="mb-0 fw-semibold"><i class="bi bi-bug me-2"></i>Honeypot blocked IPs</h5>
+            <input type="text" id="hpbSearch" class="form-control form-control-sm" style="max-width:250px" placeholder="Search IP or honeypot...">
+        </div>
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-hover mb-0">
+                    <thead><tr>
+                        <th>Attacker IP</th><th>Reported by</th><th>How it was detected</th>
+                        <th>Seen</th><th>Blocked on devices</th><th></th>
+                    </tr></thead>
+                    <tbody id="hpbRows"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+(function() {
+    var rows = [];
+    var body = document.getElementById('hpbRows');
+    var search = document.getElementById('hpbSearch');
+
+    function badge(text, cls) { return '<span class="badge ' + cls + ' me-1">' + esc(text) + '</span>'; }
+
+    function render() {
+        var term = search.value.toLowerCase();
+        var shown = rows.filter(function(r) {
+            return !term || (r.ip_address + ' ' + r.honeypots.join(' ') + ' ' + r.services.join(' ')).toLowerCase().indexOf(term) !== -1;
+        });
+        document.getElementById('hpbCount').textContent = rows.length;
+        if (!shown.length) {
+            body.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-4">No IPs blocked by a honeypot.</td></tr>';
+            return;
+        }
+        body.innerHTML = shown.map(function(r) {
+            var how = r.services.map(function(s) { return badge(s.toUpperCase(), 'bg-danger bg-opacity-50'); }).join('') +
+                (r.lateral_movement ? badge('Lateral movement', 'bg-warning text-dark') : '') +
+                (r.port_scanner ? badge('Port scanner', 'bg-info text-dark') : '') +
+                (r.detail ? '<div class="small text-muted">' + esc(r.detail) + '</div>' : '');
+            var pushed = !r.blocked ? badge('No longer blocked', 'bg-secondary') :
+                (r.push_statuses.length ? r.push_statuses.map(function(p) {
+                    var cls = p.status === 'success' ? 'bg-success' : p.status === 'failed' ? 'bg-danger' : 'bg-warning text-dark';
+                    return badge(p.device + ': ' + p.status, cls);
+                }).join('') : '<span class="text-muted small">No devices</span>');
+            return '<tr><td><code>' + esc(r.ip_address) + '</code></td>' +
+                '<td>' + r.honeypots.map(function(h) { return badge(h, 'bg-primary bg-opacity-50'); }).join('') + '</td>' +
+                '<td>' + how + '</td>' +
+                '<td class="small">' + esc(r.hits) + ' hit' + (r.hits === 1 ? '' : 's') +
+                    '<div class="text-muted">first ' + esc(r.first_seen) + '<br>last ' + esc(r.last_seen) + ' UTC</div></td>' +
+                '<td>' + pushed + '</td>' +
+                '<td><button type="button" class="btn btn-sm btn-outline-warning" data-unblock="' + esc(r.ip_address) + '"><i class="bi bi-unlock me-1"></i>Unblock</button></td></tr>';
+        }).join('');
+    }
+
+    function load() {
+        fetch("{{ url_for('dashboard.api_honeypot_blocked') }}")
+            .then(function(r) { return r.json(); })
+            .then(function(data) { rows = data.blocked || []; render(); })
+            .catch(function() {});
+    }
+
+    body.addEventListener('click', function(e) {
+        var btn = e.target.closest('[data-unblock]');
+        if (!btn || !confirm('Unblock ' + btn.dataset.unblock + '?')) return;
+        btn.disabled = true;
+        fetch('/honeypot/unblock/' + btn.dataset.unblock, {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
+            .then(function(r) { return r.json(); })
+            .then(function(data) { if (!data.success) alert(data.message); load(); });
+    });
+    search.addEventListener('input', render);
+    load();
+    setInterval(load, 5000);
+})();
+</script>

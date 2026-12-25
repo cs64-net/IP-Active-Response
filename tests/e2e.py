@@ -4,7 +4,6 @@ Env: APP=http://host:5000, SSH_HOST=<linux target with root/testpass>
 Usage: python tests/e2e.py setup   -> register honeypot, write config and bundle to /out
        python tests/e2e.py verify  -> check the alert arrived and was pushed over SSH
 """
-import html
 import json
 import os
 import re
@@ -38,9 +37,13 @@ def setup():
                json={"device_type": "linux", "hostname": os.environ["SSH_HOST"], "port": 22,
                      "username": "root", "password": "testpass"})
     print("add linux device:", r.status_code, r.json().get("message"))
-    r = s.post(f"{APP}/honeypot/instances/add",
-               data={"name": "e2e", "ip_address": "10.50.0.5", "services": "http", "csrf_token": csrf()})
-    token = re.search(r"hpt_[A-Za-z0-9_\-]+", html.unescape(r.text)).group(0)
+    services = {"ssh": 22, "http": 80, "https": 443, "ftp": 21, "telnet": 23, "rdp": 3389, "vnc": 5900,
+                "mysql": 3306, "mssql": 1433, "redis": 6379, "httpproxy": 8080, "git": 9418,
+                "snmp": 161, "tftp": 69, "sip": 5060}
+    r = s.post(f"{APP}/honeypot/instances/add", headers={"X-CSRF-Token": csrf()},
+               json={"name": "e2e", "ip_address": "10.50.0.5", "services": services})
+    token = r.json()["token"]
+    json.dump(r.json()["id"], open("/out/e2e.id", "w"))
     headers = {"X-Honeypot-Token": token}
     r = s.post(f"{APP}/api/v1/honeypot/offline/build", headers={"X-CSRF-Token": csrf()}, timeout=900)
     print("build bundle from UI:", r.status_code, r.json().get("message"))
@@ -54,6 +57,10 @@ def setup():
 def verify():
     login(PASSWORD)
     time.sleep(15)
+    instance = json.load(open("/out/e2e.id"))
+    print("connected:", s.get(f"{APP}/honeypot/instances/{instance}/status").json()["connected"])
+    for item in s.get(f"{APP}/api/dashboard/honeypot").json()["blocked"]:
+        print("honeypot tab:", item["ip_address"], item["honeypots"], item["services"], item["detail"])
     data = s.get(f"{APP}/api/dashboard").json()
     for entry in data["blocklist"]:
         print("blocked:", entry["ip_address"], entry["added_by"],
