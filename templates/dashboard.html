@@ -181,6 +181,8 @@
         <i class="bi bi-list-ul me-1"></i>Blocklist</button></li>
     <li class="nav-item"><button type="button" class="nav-link" data-bs-toggle="tab" data-bs-target="#tabHoneypot" role="tab">
         <i class="bi bi-bug me-1"></i>Honeypot blocked IPs <span class="badge bg-danger ms-1" id="hpbCount">0</span></button></li>
+    <li class="nav-item"><button type="button" class="nav-link" data-bs-toggle="tab" data-bs-target="#tabAlerts" role="tab">
+        <i class="bi bi-exclamation-triangle me-1"></i>HoneyPot Alerts</button></li>
 </ul>
 <div class="tab-content">
 <div class="tab-pane fade show active" id="tabBlocklist" role="tabpanel">
@@ -329,6 +331,7 @@
 
 </div>
 {% include '_dashboard_honeypot.html' %}
+{% include '_dashboard_alerts.html' %}
 </div>
 
 <!-- Device Status Panel -->

@@ -1,0 +1,103 @@
+<div class="tab-pane fade" id="tabAlerts" role="tabpanel">
+    <div class="card blocklist-card mb-4">
+        <div class="card-header d-flex justify-content-between align-items-center py-3">
+            <h5 class="mb-0 fw-semibold"><i class="bi bi-exclamation-triangle me-2"></i>HoneyPot Alerts</h5>
+            <input type="text" id="hpaSearch" class="form-control form-control-sm" style="max-width:280px" placeholder="Filter by IP, service or honeypot">
+        </div>
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-hover mb-0">
+                    <thead><tr><th>Attacker IP</th><th>Service</th><th>Instance</th><th>Timestamp (UTC)</th><th>Status</th></tr></thead>
+                    <tbody id="hpaRows"></tbody>
+                </table>
+            </div>
+            <div class="d-flex align-items-center justify-content-between px-3 py-2">
+                <span class="small text-muted" id="hpaTotal"></span>
+                <div>
+                    <button type="button" class="btn btn-sm btn-outline-secondary" id="hpaPrev"><i class="bi bi-chevron-left"></i></button>
+                    <span class="small mx-2" id="hpaPage"></span>
+                    <button type="button" class="btn btn-sm btn-outline-secondary" id="hpaNext"><i class="bi bi-chevron-right"></i></button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<style>
+    #hpaRows .alert-row { cursor:pointer; }
+    #hpaRows .detail-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:.75rem; }
+    #hpaRows .detail-item { background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.06); border-radius:.5rem; padding:.5rem .75rem; }
+    #hpaRows .detail-label { font-size:.7rem; text-transform:uppercase; opacity:.5; }
+    #hpaRows .detail-value { font-size:.85rem; word-break:break-all; }
+</style>
+
+<script>
+{% include '_alert_detail.js' %}
+
+(function() {
+    var page = 1, pages = 1, open = new Set(), timer = null;
+    var body = document.getElementById('hpaRows');
+    var search = document.getElementById('hpaSearch');
+    var STATUS = {blocked: ['Blocked', 'bg-danger'], updated: ['Updated', 'bg-info'],
+                  skipped_protected: ['Skipped (Protected)', 'bg-warning'], skipped_invalid: ['Skipped (Invalid)', 'bg-secondary']};
+
+    function render(data) {
+        page = data.page;
+        pages = data.pages;
+        document.getElementById('hpaTotal').textContent = data.total + (data.total === 1 ? ' alert' : ' alerts') + ' total';
+        document.getElementById('hpaPage').textContent = page + ' / ' + pages;
+        document.getElementById('hpaPrev').disabled = page <= 1;
+        document.getElementById('hpaNext').disabled = page >= pages;
+        if (!data.alerts.length) {
+            body.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-4">No alerts recorded.</td></tr>';
+            return;
+        }
+        body.innerHTML = data.alerts.map(function(a) {
+            var status = STATUS[a.status] || [a.status, 'bg-secondary'];
+            return '<tr class="alert-row" data-id="' + esc(a.id) + '"><td><code>' + esc(a.attacker_ip) + '</code></td>' +
+                '<td><span class="badge bg-secondary bg-opacity-50">' + esc(a.service_name) + '</span></td>' +
+                '<td>' + esc(a.instance_name || '—') + '</td>' +
+                '<td class="small text-muted">' + esc(a.received_at || a.alert_timestamp || '—') + '</td>' +
+                '<td><span class="badge ' + status[1] + ' bg-opacity-25">' + esc(status[0]) + '</span></td></tr>' +
+                '<tr class="d-none"><td colspan="5"><div class="detail-grid"></div></td></tr>';
+        }).join('');
+        // Keep rows expanded across the periodic refresh
+        body.querySelectorAll('.alert-row').forEach(function(row, i) {
+            row.payload = data.alerts[i].raw_payload;
+            if (open.has(row.dataset.id)) expand(row);
+        });
+    }
+
+    function expand(row) {
+        var payload = {};
+        try { payload = JSON.parse(row.payload || '{}'); } catch (e) {}
+        row.nextElementSibling.classList.remove('d-none');
+        renderAlertDetail(row.nextElementSibling.querySelector('.detail-grid'), payload);
+    }
+
+    function load() {
+        clearTimeout(timer);
+        var url = "{{ url_for('dashboard.api_honeypot_alerts') }}?page=" + page + '&search=' + encodeURIComponent(search.value.trim());
+        fetch(url)
+            .then(function(r) { return r.json(); })
+            .then(render)
+            .catch(function() {})
+            .finally(function() { clearTimeout(timer); timer = setTimeout(load, 5000); });
+    }
+
+    body.addEventListener('click', function(e) {
+        var row = e.target.closest('.alert-row');
+        if (!row) return;
+        if (open.delete(row.dataset.id)) {
+            row.nextElementSibling.classList.add('d-none');
+        } else {
+            open.add(row.dataset.id);
+            expand(row);
+        }
+    });
+    search.addEventListener('input', function() { page = 1; load(); });
+    document.getElementById('hpaPrev').addEventListener('click', function() { page -= 1; load(); });
+    document.getElementById('hpaNext').addEventListener('click', function() { page += 1; load(); });
+    load();
+})();
+</script>

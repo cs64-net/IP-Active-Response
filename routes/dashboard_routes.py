@@ -2,7 +2,7 @@
 
 import logging
 
-from flask import Blueprint, flash, jsonify, redirect, render_template, url_for
+from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
 
 from auth import login_required
 from config import Config
@@ -197,6 +197,17 @@ def api_honeypot_blocked():
     """IPs blocked by honeypot detections, for the dashboard tab."""
     manager = HoneypotManager(db_path=Config.DATABASE_PATH)
     return jsonify({"blocked": manager.get_blocked_summary()})
+
+
+@dashboard_bp.route("/api/dashboard/honeypot-alerts")
+@login_required
+def api_honeypot_alerts():
+    """Paginated honeypot alert history, for the dashboard tab."""
+    manager = HoneypotManager(db_path=Config.DATABASE_PATH)
+    return jsonify(manager.get_alerts(
+        page=max(1, request.args.get("page", 1, type=int)),
+        search=request.args.get("search", "").strip() or None,
+    ))
 
 
 @dashboard_bp.route("/api/dashboard/clear-stats", methods=["POST"])

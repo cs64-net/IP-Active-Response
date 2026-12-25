@@ -74,6 +74,17 @@ with sync_playwright() as p:
     expect(page.locator("#hpbRows")).to_contain_text("browser-pot")
     assert page.locator("#hpbRows img").count() == 0
     page.screenshot(path="/out/dashboard.png", full_page=True)
+    page.click("[data-bs-target='#tabAlerts']")
+    expect(page.locator("#hpaRows")).to_contain_text("203.0.113.77/32")
+    page.click("#hpaRows .alert-row >> nth=0")
+    expect(page.locator("#hpaRows .detail-grid >> nth=0")).to_contain_text("Source IP")
+    assert page.locator("#hpaRows img").count() == 0
+    page.wait_for_timeout(6000)  # the row stays open across a refresh
+    expect(page.locator("#hpaRows .detail-grid >> nth=0")).to_contain_text("Source IP")
+    page.screenshot(path="/out/alerts.png", full_page=True)
+    page.fill("#hpaSearch", "nomatch")
+    expect(page.locator("#hpaRows")).to_contain_text("No alerts")
+    page.click("[data-bs-target='#tabHoneypot']")
     page.click("[data-unblock]")
     expect(page.locator("#hpbRows")).to_contain_text("No IPs", timeout=10000)
     print("JS errors:", errors)
