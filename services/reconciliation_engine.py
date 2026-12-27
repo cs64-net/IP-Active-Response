@@ -6,6 +6,7 @@ import logging
 import uuid
 
 from database import get_db
+from services.ip_validation import canonical_ip
 from services.rules_engine import _write_audit_log
 
 logger = logging.getLogger(__name__)
@@ -99,11 +100,14 @@ class ReconciliationEngine:
 
         Returns:
             Dict with "missing" (IPs in desired but not actual) and
-            "extraneous" (IPs in actual but not desired) as sets.
+            "extraneous" (IPs in actual but not desired) as sets. Addresses are
+            compared in canonical form; the sets hold the original strings.
         """
+        desired_keys = {canonical_ip(ip) for ip in desired}
+        actual_keys = {canonical_ip(ip) for ip in actual}
         return {
-            "missing": desired - actual,
-            "extraneous": actual - desired,
+            "missing": {ip for ip in desired if canonical_ip(ip) not in actual_keys},
+            "extraneous": {ip for ip in actual if canonical_ip(ip) not in desired_keys},
         }
 
     def run_reconciliation(self) -> dict:
@@ -146,6 +150,11 @@ class ReconciliationEngine:
             drift = self.compute_drift(desired, actual)
             missing = drift["missing"]
             extraneous = drift["extraneous"]
+
+            # Interim (E-11): null routes may have been added by hand and cannot
+            # be told apart from ours yet, so none are removed.
+            if device.get("block_method") == "null_route":
+                extraneous = set()
 
             if not missing and not extraneous:
                 continue

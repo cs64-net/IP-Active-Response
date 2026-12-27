@@ -22,3 +22,15 @@ def parse_network(value):
     if network.prefixlen == 0:
         raise ValueError("A /0 network would block all traffic")
     return network
+
+
+def canonical_ip(value):
+    """Return ``value`` in ``address/prefix`` form, for comparing spellings.
+
+    Anything ``parse_network`` rejects is returned unchanged, so it only
+    equals an identical value.
+    """
+    try:
+        return str(parse_network(value))
+    except ValueError:
+        return value
