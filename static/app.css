@@ -54,3 +54,12 @@
     /* !important: the hover rules in the templates load after this file. */
     .card:hover { transform: none !important; }
 }
+
+/* Vendor logos on the Add Device tiles: one box size per tile group */
+.vendor-logo { display: flex; align-items: center; justify-content: center; height: 2.5rem; }
+.vendor-logo img { height: 100%; width: 6rem; max-width: 100%; object-fit: contain; }
+.vendor-logo-lg { height: 3rem; }
+:root[data-bs-theme="dark"] .vendor-logo .logo-light,
+:root[data-bs-theme="light"] .vendor-logo .logo-dark { display: none; }
+.vendor-logo-card { height: 1.75rem; flex: none; }
+.vendor-logo-card img { width: 3rem; }

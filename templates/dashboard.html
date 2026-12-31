@@ -456,16 +456,28 @@
     // =====================
     // SUMMARIES AND DEVICES
     // =====================
-    var deviceIcons = {
-        pfsense: 'bi-fire text-warning', linux: 'bi-terminal text-info',
-        cisco_ios: 'bi-hdd-network text-primary', cisco_asa: 'bi-shield-lock text-danger',
-        fortinet: 'bi-shield-check text-success', palo_alto: 'bi-shield-fill text-info',
-        unifi: 'bi-wifi text-secondary'
-    };
     var deviceTypeLabels = {
         pfsense: 'pfSense', linux: 'Linux', cisco_ios: 'Cisco IOS', cisco_asa: 'Cisco ASA',
-        fortinet: 'Fortinet', palo_alto: 'Palo Alto', unifi: 'UniFi'
+        fortinet: 'Fortinet', palo_alto: 'Palo Alto', unifi: 'UniFi',
+        juniper_srx: 'Juniper SRX', juniper_mx: 'Juniper MX', checkpoint: 'Check Point',
+        aws_waf: 'AWS WAF', azure_nsg: 'Azure NSG', gcp_firewall: 'GCP Firewall', oci_nsg: 'OCI NSG'
     };
+    var logoBase = {{ url_for('static', filename='vendor/logos/')|tojson }};
+    var darkLogos = ['aws_waf', 'checkpoint'];
+    function vendorLogo(type) {
+        // Only known types have a file
+        if (!Object.prototype.hasOwnProperty.call(deviceTypeLabels, type)) return icon('bi-hdd text-muted');
+        var box = node('div', 'vendor-logo');
+        var files = darkLogos.indexOf(type) === -1 ? [['', '']]
+            : [['', 'logo-light'], ['-dark', 'logo-dark']];
+        files.forEach(function(file) {
+            var image = node('img', file[1]);
+            image.src = logoBase + type + file[0] + '.svg';
+            image.alt = '';
+            box.append(image);
+        });
+        return box;
+    }
     function capitalize(text) { return text.charAt(0).toUpperCase() + text.slice(1); }
     function utc(value) { return value ? value.slice(0, 19).replace('T', ' ') + ' UTC' : '\u2014'; }
 
@@ -475,7 +487,7 @@
         var body = node('div', 'card-body text-center py-4');
         var picture = node('div', 'mb-2');
         picture.style.fontSize = '2rem';
-        picture.append(icon(deviceIcons[d.device_type] || 'bi-hdd text-muted'));
+        picture.append(vendorLogo(d.device_type));
         body.append(picture, node('h6', 'card-title fw-semibold mb-1', d.friendly_name || d.hostname));
         if (d.friendly_name) {
             var host = node('p', 'card-text mb-1');

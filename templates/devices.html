@@ -167,23 +167,6 @@
 <!-- Device Cards Grid Container -->
 {% if total_count > 0 %}
 <div class="devices-grid" id="devicesGrid">
-    {# ── Device type icon mapping ── #}
-    {% set icon_map = {
-        'pfsense':      {'icon': 'bi-fire',         'color': 'text-warning'},
-        'linux':        {'icon': 'bi-terminal',      'color': 'text-info'},
-        'cisco_ios':    {'icon': 'bi-hdd-rack',      'color': 'text-info'},
-        'cisco_asa':    {'icon': 'bi-shield-lock',   'color': 'text-info'},
-        'fortinet':     {'icon': 'bi-shield-check',  'color': 'text-danger'},
-        'palo_alto':    {'icon': 'bi-bricks',        'color': 'text-warning'},
-        'unifi':        {'icon': 'bi-wifi',          'color': 'text-primary'},
-        'juniper_srx':  {'icon': 'bi-router',        'color': 'text-info'},
-        'juniper_mx':   {'icon': 'bi-diagram-3',     'color': 'text-info'},
-        'checkpoint':   {'icon': 'bi-shield-fill-check', 'color': 'text-primary'},
-        'aws_waf':      {'icon': 'bi-cloud',         'color': 'text-warning'},
-        'azure_nsg':    {'icon': 'bi-cloud-fill',    'color': 'text-info'},
-        'gcp_firewall': {'icon': 'bi-cloud-haze',    'color': 'text-primary'},
-        'oci_nsg':      {'icon': 'bi-cloud-check',   'color': 'text-danger'}
-    } %}
 
     {# ── Device type human-readable labels ── #}
     {% set type_labels = {
@@ -211,12 +194,22 @@
     } %}
 
     {% for device in devices %}
-    {% set dev_icon = icon_map.get(device.device_type, {'icon': 'bi-hdd-network', 'color': 'text-secondary'}) %}
     <div class="card device-card" data-device-id="{{ device.id }}">
         <div class="card-body">
             <!-- Device icon and name -->
             <div class="d-flex align-items-center mb-3">
-                <i class="bi {{ dev_icon.icon }} {{ dev_icon.color }} me-2" style="font-size:1.5rem;"></i>
+                {% if device.device_type in type_labels %}
+                <div class="vendor-logo vendor-logo-card me-2">
+                    {% if device.device_type in ('aws_waf', 'checkpoint') %}
+                    <img src="{{ url_for('static', filename='vendor/logos/' ~ device.device_type ~ '.svg') }}" alt="" class="logo-light">
+                    <img src="{{ url_for('static', filename='vendor/logos/' ~ device.device_type ~ '-dark.svg') }}" alt="" class="logo-dark">
+                    {% else %}
+                    <img src="{{ url_for('static', filename='vendor/logos/' ~ device.device_type ~ '.svg') }}" alt="">
+                    {% endif %}
+                </div>
+                {% else %}
+                <i class="bi bi-hdd-network text-secondary me-2" style="font-size:1.5rem;"></i>
+                {% endif %}
                 <div class="flex-grow-1 min-width-0">
                     <h6 class="mb-0 text-truncate device-name" title="{{ device.friendly_name or device.hostname }}">{{ device.friendly_name or device.hostname }}</h6>
                     {% if device.friendly_name %}
@@ -338,7 +331,7 @@
                         <div class="col-5">
                             <div class="card h-100 wizard-type-card" data-type="pfsense" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-4" style="background:linear-gradient(135deg,rgba(234,88,12,0.1),rgba(251,146,60,0.05));border-radius:0.875rem">
-                                    <i class="bi bi-fire" style="font-size:3rem;color:#f97316"></i>
+                                    <div class="vendor-logo vendor-logo-lg" title="pfSense"><img src="{{ url_for('static', filename='vendor/logos/pfsense.svg') }}" alt="" class="logo"></div>
                                     <h5 class="mt-3 mb-1 fw-semibold">pfSense</h5>
                                     <small class="text-body-secondary">Firewall with web API</small>
                                 </div>
@@ -347,7 +340,7 @@
                         <div class="col-5">
                             <div class="card h-100 wizard-type-card" data-type="linux" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-4" style="background:linear-gradient(135deg,rgba(59,130,246,0.1),rgba(96,165,250,0.05));border-radius:0.875rem">
-                                    <i class="bi bi-terminal" style="font-size:3rem;color:#3b82f6"></i>
+                                    <div class="vendor-logo vendor-logo-lg" title="Linux"><img src="{{ url_for('static', filename='vendor/logos/linux.svg') }}" alt="" class="logo"></div>
                                     <h5 class="mt-3 mb-1 fw-semibold">Linux</h5>
                                     <small class="text-body-secondary">SSH null route blocking</small>
                                 </div>
@@ -358,7 +351,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="cisco_ios" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(0,188,212,0.1),rgba(0,188,212,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-hdd-rack" style="font-size:2.5rem;color:#00bcd4"></i>
+                                    <div class="vendor-logo" title="Cisco"><img src="{{ url_for('static', filename='vendor/logos/cisco_ios.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">Cisco IOS <span class="badge bg-info text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Beta</span></h6>
                                     <small class="text-body-secondary">Router ACL management</small>
                                     <small class="text-warning d-block mt-1"><i class="bi bi-exclamation-triangle me-1"></i>Max 1K blocklist entries recommended</small>
@@ -368,7 +361,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="cisco_asa" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(0,150,136,0.1),rgba(0,150,136,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-shield-lock" style="font-size:2.5rem;color:#009688"></i>
+                                    <div class="vendor-logo" title="Cisco"><img src="{{ url_for('static', filename='vendor/logos/cisco_asa.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">Cisco ASA <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Alpha</span></h6>
                                     <small class="text-body-secondary">Object group management</small>
                                     <small class="text-warning d-block mt-1"><i class="bi bi-exclamation-triangle me-1"></i>Max 1K blocklist entries recommended</small>
@@ -378,7 +371,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="fortinet" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(244,67,54,0.1),rgba(244,67,54,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-shield-check" style="font-size:2.5rem;color:#f44336"></i>
+                                    <div class="vendor-logo" title="Fortinet"><img src="{{ url_for('static', filename='vendor/logos/fortinet.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">Fortinet <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Alpha</span></h6>
                                     <small class="text-body-secondary">Address group management</small>
                                 </div>
@@ -389,7 +382,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="palo_alto" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(255,152,0,0.1),rgba(255,152,0,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-bricks" style="font-size:2.5rem;color:#ff9800"></i>
+                                    <div class="vendor-logo" title="Palo Alto Networks"><img src="{{ url_for('static', filename='vendor/logos/palo_alto.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">Palo Alto <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Alpha</span></h6>
                                     <small class="text-body-secondary">Address group management</small>
                                 </div>
@@ -398,7 +391,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="unifi" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(33,150,243,0.1),rgba(33,150,243,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-wifi" style="font-size:2.5rem;color:#2196f3"></i>
+                                    <div class="vendor-logo" title="Ubiquiti"><img src="{{ url_for('static', filename='vendor/logos/unifi.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">UniFi <span class="badge bg-info text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Beta</span></h6>
                                     <small class="text-body-secondary">Network List via API</small>
                                 </div>
@@ -407,7 +400,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="juniper_srx" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(0,150,136,0.1),rgba(0,150,136,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-router" style="font-size:2.5rem;color:#009688"></i>
+                                    <div class="vendor-logo" title="Juniper"><img src="{{ url_for('static', filename='vendor/logos/juniper_srx.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">Juniper SRX <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Alpha</span></h6>
                                     <small class="text-body-secondary">Address-set or null route via SSH</small>
                                 </div>
@@ -418,7 +411,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="juniper_mx" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(0,150,136,0.1),rgba(0,150,136,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-diagram-3" style="font-size:2.5rem;color:#009688"></i>
+                                    <div class="vendor-logo" title="Juniper"><img src="{{ url_for('static', filename='vendor/logos/juniper_mx.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">Juniper MX <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Alpha</span></h6>
                                     <small class="text-body-secondary">Prefix-list or null route via SSH</small>
                                 </div>
@@ -427,7 +420,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="checkpoint" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(156,39,176,0.1),rgba(156,39,176,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-shield-fill-check" style="font-size:2.5rem;color:#9c27b0"></i>
+                                    <div class="vendor-logo" title="Check Point"><img src="{{ url_for('static', filename='vendor/logos/checkpoint.svg') }}" alt="" class="logo-light"><img src="{{ url_for('static', filename='vendor/logos/checkpoint-dark.svg') }}" alt="" class="logo-dark"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">Check Point <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Alpha</span></h6>
                                     <small class="text-body-secondary">Object group via Management API</small>
                                 </div>
@@ -440,7 +433,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="aws_waf" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(255,153,0,0.1),rgba(255,153,0,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-cloud" style="font-size:2.5rem;color:#ff9900"></i>
+                                    <div class="vendor-logo" title="AWS"><img src="{{ url_for('static', filename='vendor/logos/aws_waf.svg') }}" alt="" class="logo-light"><img src="{{ url_for('static', filename='vendor/logos/aws_waf-dark.svg') }}" alt="" class="logo-dark"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">AWS WAF <span class="badge bg-info text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Beta</span></h6>
                                     <small class="text-body-secondary">WAF IP set management</small>
                                 </div>
@@ -449,7 +442,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="azure_nsg" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(0,120,212,0.1),rgba(0,120,212,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-cloud-fill" style="font-size:2.5rem;color:#0078d4"></i>
+                                    <div class="vendor-logo" title="Microsoft Azure"><img src="{{ url_for('static', filename='vendor/logos/azure_nsg.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">Azure NSG <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Alpha</span></h6>
                                     <small class="text-body-secondary">Network Security Group rules</small>
                                 </div>
@@ -460,7 +453,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="gcp_firewall" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(66,133,244,0.1),rgba(66,133,244,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-cloud-haze" style="font-size:2.5rem;color:#4285f4"></i>
+                                    <div class="vendor-logo" title="Google Cloud"><img src="{{ url_for('static', filename='vendor/logos/gcp_firewall.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">GCP Firewall <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Alpha</span></h6>
                                     <small class="text-body-secondary">VPC firewall deny rules</small>
                                 </div>
@@ -469,7 +462,7 @@
                         <div class="col-4">
                             <div class="card h-100 wizard-type-card" data-type="oci_nsg" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
                                 <div class="card-body text-center py-3" style="background:linear-gradient(135deg,rgba(196,22,28,0.1),rgba(196,22,28,0.03));border-radius:0.875rem">
-                                    <i class="bi bi-cloud-check" style="font-size:2.5rem;color:#c4161c"></i>
+                                    <div class="vendor-logo" title="Oracle"><img src="{{ url_for('static', filename='vendor/logos/oci_nsg.svg') }}" alt="" class="logo"></div>
                                     <h6 class="mt-2 mb-0 fw-semibold">OCI NSG <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">Alpha</span></h6>
                                     <small class="text-body-secondary">Network Security Group rules</small>
                                 </div>
