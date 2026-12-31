@@ -9,6 +9,7 @@ from typing import Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from services import recovery, route_tagging, seed_cleanup
 from services.push_orchestrator import PushOrchestrator
 
 logger = logging.getLogger(__name__)
@@ -30,11 +31,21 @@ class QueueProcessor:
         self.scheduler: Optional[BackgroundScheduler] = None
         self.running = False
 
+    def poll(self) -> None:
+        """Queue recovered devices' work, dispatch, and visit idle devices."""
+        recovery.run(self.db_path, self.orchestrator)
+        self.orchestrator.process_pending_operations(
+            tag_only=[*route_tagging.idle_devices(self.db_path),
+                      *seed_cleanup.due_devices(self.db_path)])
+
     def start(self) -> None:
         """Start polling the operation queue."""
+        # Rows left in_progress by the previous process have no worker
+        self.orchestrator.reset_in_progress()
+        self.orchestrator.start()
         self.scheduler = BackgroundScheduler()
         self.scheduler.add_job(
-            self.orchestrator.process_pending_operations,
+            self.poll,
             "interval",
             seconds=self.poll_interval,
             id="queue_processor",
@@ -44,7 +55,8 @@ class QueueProcessor:
         logger.info("QueueProcessor started with %ds poll interval", self.poll_interval)
 
     def stop(self) -> None:
-        """Gracefully stop processing."""
+        """Stop polling and claim no more rows; running device calls finish."""
+        self.orchestrator.stop()
         if self.scheduler is not None:
             self.scheduler.shutdown(wait=False)
             self.scheduler = None

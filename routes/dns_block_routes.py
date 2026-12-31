@@ -3,12 +3,15 @@
 import logging
 from typing import Optional
 
-from flask import Blueprint, flash, redirect, render_template, request, url_for
+from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
 
 from auth import login_required
 from config import Config
+from database import get_db
 from routes.geo_data import COUNTRIES, POPULAR_COUNTRY_CODES
 from routes.geo_routes import get_enabled_countries
+from routes.preview import preview_failure, preview_result
+from services import paging
 from services.dns_block_manager import DNSBlockManager
 from services.dns_block_scheduler import DNSBlockScheduler
 from services.feed_manager import FeedManager
@@ -41,23 +44,44 @@ def _get_dns_block_scheduler() -> Optional[DNSBlockScheduler]:
 @login_required
 def index():
     """Render DNS / Geo Blocks page with all entries and geo-blocking context."""
-    manager = _get_dns_block_manager()
     try:
-        entries = manager.get_all_entries()
+        with get_db(Config.DATABASE_PATH) as conn:
+            entry_count = conn.execute("SELECT COUNT(*) FROM dns_block_entries").fetchone()[0]
     except Exception as e:
-        logger.error("Error fetching DNS block entries: %s", e)
-        entries = []
+        logger.error("Error counting DNS block entries: %s", e)
+        entry_count = 0
 
     feed_manager = FeedManager(db_path=Config.DATABASE_PATH)
     enabled_countries = get_enabled_countries(feed_manager)
 
     return render_template("dns_blocks.html",
-        entries=entries,
+        entry_count=entry_count,
         countries=COUNTRIES,
         popular_codes=POPULAR_COUNTRY_CODES,
         enabled_countries=enabled_countries,
         geo_refresh_interval=86400,
     )
+
+
+_DNS_VIEW = paging.View(
+    sorts={"domain": "domain", "server": "dns_server", "interval": "refresh_interval",
+           "enabled": "enabled", "last_refresh": "last_refresh_time",
+           "status": "last_refresh_status", "ip_count": "last_refresh_ip_count",
+           "created": "created_at"},
+    default_sort="-created",
+    search=("domain", "dns_server"),
+    filters={"status": ("last_refresh_status", ("success", "error", "pending")),
+             "enabled": ("enabled", ("0", "1"))},
+)
+
+
+@dns_block_bp.route("/api/dns-blocks")
+@login_required
+def api_dns_blocks():
+    """One page of DNS block entries."""
+    query = paging.parse(request.args, _DNS_VIEW)
+    with get_db(Config.DATABASE_PATH) as conn:
+        return jsonify(paging.fetch(conn, query, "*", "dns_block_entries"))
 
 
 @dns_block_bp.route("/dns-blocks/add", methods=["POST"])
@@ -103,6 +127,39 @@ def add_entry():
         flash("An unexpected error occurred while creating the DNS block entry.", "error")
 
     return redirect(url_for("dns_blocks.index"))
+
+
+@dns_block_bp.route("/dns-blocks/preview", methods=["POST"])
+@login_required
+def preview_entry():
+    """Resolve a domain and count its addresses; with ``id``, as an edit of that entry."""
+    domain = request.form.get("domain", "").strip()
+    dns_server = request.form.get("dns_server", "").strip()
+    entry_id = request.form.get("id", "").strip()
+    manager = _get_dns_block_manager()
+    previous = 0
+    if entry_id:
+        with get_db(Config.DATABASE_PATH) as conn:
+            entry = conn.execute(
+                "SELECT domain, dns_server FROM dns_block_entries WHERE id = ?",
+                (entry_id,)).fetchone()
+            if not entry:
+                return preview_failure("DNS block entry not found.", 404)
+            previous = conn.execute(
+                "SELECT COUNT(*) FROM dns_resolved_ips WHERE dns_block_entry_id = ?",
+                (entry_id,)).fetchone()[0]
+        domain = domain or entry["domain"]
+        dns_server = dns_server or entry["dns_server"]
+    if not manager._validate_domain(domain):
+        return preview_failure(f"Invalid domain name '{domain}'.")
+    if not manager._validate_dns_server(dns_server):
+        return preview_failure(f"Invalid DNS server address '{dns_server}'. "
+                               "Must be a valid IPv4 or IPv6 address.")
+
+    ips, error = manager.lookup(domain, dns_server, had_ips=previous > 0)
+    if error:
+        return preview_failure(error)
+    return preview_result(len(ips), previous)
 
 
 @dns_block_bp.route("/dns-blocks/<int:entry_id>/edit", methods=["POST"])

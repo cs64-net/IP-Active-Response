@@ -12,6 +12,14 @@ from typing import List, Optional
 
 import requests
 
+from clients.base_client import ProbeResult
+from services.object_names import INITIAL_DEFAULT
+from clients.errors import DeviceError
+from clients.http_errors import error_kind, probe_call
+from clients.null_routes import (
+    CONFLICT, SKIP, Route, RouteTable, classify_add, classify_remove, parse_destination,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -20,10 +28,380 @@ class PfSenseError(Exception):
     pass
 
 
+# Description that marks a null route as added by this application
+ROUTE_TAG = "SOC IP Blocker - blocked"
+NULL_GATEWAYS = ("Null4", "Null6")
+
+
+class _RoutesPage(HTMLParser):
+    """Reads system_routes.php.
+
+    The route table is the one with Network, Gateway and Description headers.
+    pfSense does not close its <tbody>. Each route row links to
+    ``?act=del&id=N``, and a disabled route offers to enable itself.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.rows = []          # {cells, id, disabled}
+        self.columns = None     # header name -> cell index
+        self.complete = False   # the route table was read to its end
+        self.pending = False    # an "Apply Changes" box is shown
+        self.applied = False    # a success box is shown
+        self._in_table = False
+        self._headers = []
+        self._row = None
+        self._cell = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        if tag in ("button", "input") and attrs.get("name") == "apply":
+            self.pending = True
+        if tag == "div" and "alert-success" in classes:
+            self.applied = True
+        if tag == "table" and not self.complete:
+            self._in_table, self._headers = True, []
+        elif not self._in_table:
+            return
+        elif tag == "tr":
+            self._row = {"cells": [], "id": None, "disabled": False}
+        elif tag in ("td", "th"):
+            self._cell = []
+        elif tag == "a" and self._row is not None:
+            href = attrs.get("href") or ""
+            match = re.search(r"[?&]act=del&id=(\d+)", href)
+            if match:
+                self._row["id"] = match.group(1)
+            if "act=toggle" in href and (
+                    attrs.get("title") == "Enable route"
+                    or {"fa-square-check", "fa-check-square-o"} & set(classes)):
+                self._row["disabled"] = True
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        if not self._in_table:
+            return
+        if tag in ("td", "th") and self._cell is not None:
+            text = "".join(self._cell).strip()
+            self._cell = None
+            if tag == "th":
+                self._headers.append(text)
+            elif self._row is not None:
+                self._row["cells"].append(text)
+        elif tag == "tr" and self._row is not None:
+            if self._row["cells"]:
+                self.rows.append(self._row)
+            self._row = None
+        elif tag == "table":
+            self._in_table = False
+            if {"Network", "Gateway", "Description"} <= set(self._headers):
+                self.columns = {name: i for i, name in enumerate(self._headers)}
+                self.complete = True
+            else:
+                self.rows = []
+
+    def table(self) -> RouteTable:
+        """Return the routes; raise PfSenseError if the page is not understood."""
+        if not self.complete:
+            raise PfSenseError("The page has no static route table")
+        routes = []
+        for row in self.rows:
+            cells = row["cells"]
+            if len(cells) != len(self._headers) or row["id"] is None:
+                raise PfSenseError("Unrecognised row in the static route table")
+            destination = cells[self.columns["Network"]]
+            try:
+                network = parse_destination(destination)
+            except ValueError:
+                # An alias name is not expanded; anything else is a parse failure
+                if re.fullmatch(r"[A-Za-z0-9_]+", destination):
+                    continue
+                raise PfSenseError(f"Unrecognised route destination: {destination!r}")
+            gateway = cells[self.columns["Gateway"]].split(" - ")[0].strip()
+            description = cells[self.columns["Description"]]
+            null = gateway in NULL_GATEWAYS
+            routes.append(Route(
+                network=network,
+                null=null,
+                owned=null and description.startswith(ROUTE_TAG),
+                text=f"{network} via {gateway}" + (f" ({description})" if description else ""),
+                disabled=row["disabled"],
+                ref=row["id"],
+            ))
+        return RouteTable(routes)
+
+
+def _parse_routes_page(html: str) -> tuple:
+    """Return (RouteTable, page) for the static routes page."""
+    page = _RoutesPage()
+    page.feed(html)
+    page.close()
+    return page.table(), page
+
+
+class _FormErrors(HTMLParser):
+    """Collects the messages of a rejected pfSense form."""
+
+    def __init__(self):
+        super().__init__()
+        self.rejected = False
+        self.messages = []
+        self._depth = 0     # <div> depth inside the error box
+        self._item = None
+
+    def handle_starttag(self, tag, attrs):
+        classes = (dict(attrs).get("class") or "").split()
+        if tag == "div" and (self._depth or "input-errors" in classes):
+            self.rejected = True
+            self._depth += 1
+        elif tag == "li" and self._depth:
+            self._item = []
+
+    def handle_data(self, data):
+        if self._item is not None:
+            self._item.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "div" and self._depth:
+            self._depth -= 1
+        elif tag == "li" and self._item is not None:
+            self.messages.append("".join(self._item).strip())
+            self._item = None
+
+
+class _RuleRows(HTMLParser):
+    """The rows of a rules page: the texts of their cells and their delete id."""
+
+    def __init__(self):
+        super().__init__()
+        self.rows = []      # {cells, id}
+        self.complete = False  # a table was read to its end
+        self._cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self.rows.append({"cells": [], "id": None})
+        elif tag == "td" and self.rows:
+            self._cell = []
+        elif tag == "a" and self.rows:
+            match = re.search(r"act=del\b.*?\bid=(\d+)", dict(attrs).get("href") or "")
+            if match:
+                self.rows[-1]["id"] = match.group(1)
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "td" and self._cell is not None:
+            # pfSense puts <wbr> after each "_" of a name, so join without spaces
+            self.rows[-1]["cells"].append("".join(self._cell).strip())
+            self._cell = None
+        elif tag == "table":
+            self.complete = True
+
+
+class _RuleForm(HTMLParser):
+    """The values the rule edit page would submit."""
+
+    def __init__(self):
+        super().__init__()
+        self.fields = {}
+        self._select = None  # (name, multiple, first value, selected values)
+        self._text = None  # name of the open textarea
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        name = attrs.get("name")
+        if tag == "option" and self._select:
+            value = attrs.get("value") or ""
+            if self._select[2] is None:
+                self._select[2] = value
+            if "selected" in attrs:
+                self._select[3].append(value)
+        elif not name or name == "__csrf_magic" or "disabled" in attrs:
+            return
+        elif tag == "select":
+            self._select = [name, "multiple" in attrs, None, []]
+        elif tag == "textarea":
+            self._text, self.fields[name] = name, ""
+        elif tag == "input":
+            kind = (attrs.get("type") or "text").lower()
+            if kind in ("submit", "button", "reset", "image", "file"):
+                return
+            if kind in ("checkbox", "radio") and "checked" not in attrs:
+                return
+            self.fields[name] = attrs.get("value", "on" if kind == "checkbox" else "")
+
+    def handle_data(self, data):
+        if self._text:
+            self.fields[self._text] += data
+
+    def handle_endtag(self, tag):
+        if tag == "textarea":
+            self._text = None
+        elif tag == "select" and self._select:
+            name, multiple, first, selected = self._select
+            if multiple:
+                self.fields[name] = selected
+            elif first is not None:
+                self.fields[name] = selected[0] if selected else first
+            self._select = None
+
+
+def _own_rules(html: str, alias_name: str) -> list:
+    """The application's rules on a rules page that reference *alias_name*.
+
+    A rule references the alias if its source or destination cell is the name;
+    the description only says whose rule it is and which direction.
+
+    Returns:
+        ``[(row text, rule id or None)]``.
+
+    Raises:
+        PfSenseError: If the page has no complete table, so it cannot say that
+            there is no rule.
+    """
+    # The whole page is parsed: the alias popover of a cell holds "<table><tr>"
+    # inside an attribute, so the markup cannot be split on "<tr" as text.
+    parser = _RuleRows()
+    parser.feed(html)
+    if not parser.complete:
+        raise PfSenseError("Unrecognised floating rules page")
+    found = []
+    for row in parser.rows:
+        text = " ".join(row["cells"])
+        if "SOC IP Blocker" in text and alias_name in row["cells"]:
+            found.append((text, row["id"]))
+    return found
+
+
+class _AliasList(HTMLParser):
+    """Reads firewall_aliases.php: the table with Name, Type and Values headers."""
+
+    def __init__(self):
+        super().__init__()
+        self.aliases = {}       # name -> id, None if the row has no edit link
+        self.complete = False   # the alias table was read to its end
+        self._headers = None    # set while inside a table
+        self._row = None
+        self._cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self._headers, self._rows = [], []
+        elif self._headers is None:
+            return
+        elif tag == "tr":
+            self._row = {"cells": [], "id": None}
+        elif tag in ("td", "th"):
+            self._cell = []
+        elif tag == "a" and self._row is not None:
+            match = re.search(r"firewall_aliases_edit\.php\?id=(\d+)", dict(attrs).get("href") or "")
+            if match:
+                self._row["id"] = match.group(1)
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        if self._headers is None:
+            return
+        if tag in ("td", "th") and self._cell is not None:
+            text = "".join(self._cell).strip()
+            self._cell = None
+            if tag == "th":
+                self._headers.append(text)
+            elif self._row is not None:
+                self._row["cells"].append(text)
+        elif tag == "tr" and self._row is not None:
+            if self._row["cells"]:
+                self._rows.append(self._row)
+            self._row = None
+        elif tag == "table":
+            if {"Name", "Type", "Values"} <= set(self._headers):
+                self.aliases = {r["cells"][0]: r["id"] for r in self._rows}
+                self.complete = True
+            self._headers = None
+
+
+class _AliasForm(HTMLParser):
+    """Reads the form of firewall_aliases_edit.php."""
+
+    def __init__(self):
+        super().__init__()
+        self.fields = {}        # input or select name -> value
+        self.complete = False   # the form holding the alias was read to its end
+        self._select = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "input" and attrs.get("name"):
+            self.fields[attrs["name"]] = attrs.get("value") or ""
+        elif tag == "select":
+            self._select = attrs.get("name")
+        elif tag == "option" and self._select and "selected" in attrs:
+            self.fields[self._select] = attrs.get("value") or ""
+
+    def handle_endtag(self, tag):
+        if tag == "select":
+            self._select = None
+        elif tag == "form" and "name" in self.fields and "address0" in self.fields:
+            self.complete = True
+
+    def entries(self) -> list:
+        """Return [(entry, description)]; addresses carry their mask."""
+        indexes = sorted(int(m.group(1)) for m in
+                         (re.fullmatch(r"address(\d+)", name) for name in self.fields) if m)
+        found = []
+        for i in indexes:
+            value = self.fields[f"address{i}"].strip()
+            if not value:
+                continue
+            mask = self.fields.get(f"address_subnet{i}")
+            if "/" not in value:
+                try:
+                    host = ipaddress.ip_address(value).max_prefixlen
+                    value = f"{value}/{mask or host}"
+                except ValueError:
+                    pass  # a host name or nested alias has no mask
+            found.append((value, self.fields.get(f"detail{i}", "")))
+        return found
+
+
+def _entry_key(entry: str):
+    """Identity of an alias entry: the network with its mask, else the text."""
+    try:
+        return parse_destination(entry)
+    except ValueError:
+        return entry.strip().lower()
+
+
+def _page_flags(html: str):
+    """Return a parser telling whether a page offers or confirms "Apply Changes"."""
+    page = _RoutesPage()
+    page.feed(html)
+    return page
+
+
+def _device_error(error: Exception, context: str) -> DeviceError:
+    """Turn a call-level failure into a DeviceError with its kind."""
+    kind = error_kind(error)
+    if kind == "rejected" and "Login failed" in str(error):
+        kind = "auth"
+    return DeviceError(kind, f"{context}: {error}")
+
+
 class PfSenseClient:
     """Client for interacting with pfSense web interface via HTTP."""
 
-    def __init__(self, host: str, username: str, password: str, verify_ssl: bool = False, block_method: str = "null_route"):
+    def __init__(self, host: str, username: str, password: str, verify_ssl: bool = False, block_method: str = "null_route",
+                 alias_name: str = INITIAL_DEFAULT):
         """Initialize with pfSense web interface credentials.
 
         Args:
@@ -33,6 +411,7 @@ class PfSenseClient:
             verify_ssl: Whether to verify SSL certificates.
             block_method: 'null_route' or 'floating_rule' — determines which
                           methods add_rules_bulk/remove_rules_bulk delegate to.
+            alias_name: The device's Object_Name, used for the alias.
         """
         self.host = host.rstrip("/")
         if not self.host.startswith(("http://", "https://")):
@@ -41,6 +420,7 @@ class PfSenseClient:
         self.password = password
         self.verify_ssl = verify_ssl
         self.block_method = block_method
+        self.alias_name = alias_name or INITIAL_DEFAULT
         self.session: Optional[requests.Session] = None
         self.csrf_token: Optional[str] = None
 
@@ -167,114 +547,37 @@ class PfSenseClient:
             return (ip_or_cidr, "128")
         return (ip_or_cidr, "32")
 
-    def _parse_alias_entries(self, html: str) -> tuple:
-        """Parse alias address entries and subnet masks from pfSense edit page HTML.
+    # Each entry is three form fields and PHP drops fields past max_input_vars
+    # (5000) without an error, so longer lists are sent in one address box.
+    MAX_ENTRY_ROWS = 1600
+    MAX_ALIAS_ENTRIES = 5000  # pfSense's own limit
+    ENTRY_DETAIL = "SOC blocked entry"
 
-        Uses Python's stdlib HTMLParser for reliable parsing instead of regex,
-        since pfSense's HTML attribute ordering varies across versions.
-
-        Args:
-            html: HTML content from the alias edit page.
-
-        Returns:
-            Tuple of (existing_ips, existing_addrs) where:
-                existing_ips: list of full CIDR strings (e.g. ['10.0.0.0/24', '1.2.3.4/32'])
-                existing_addrs: list of just the address parts (e.g. ['10.0.0.0', '1.2.3.4'])
-        """
-        addr_map = {}    # index -> address value
-        subnet_map = {}  # index -> subnet mask value
-
-        class _AliasHTMLParser(HTMLParser):
-            """Stateful parser that extracts address inputs and subnet selects."""
-
-            def __init__(self):
-                super().__init__()
-                # Track which <select name="address_subnetN"> we're inside
-                self._in_select = None  # None or index string
-
-            def handle_starttag(self, tag, attrs):
-                attr_dict = dict(attrs)
-
-                if tag == "input":
-                    name = attr_dict.get("name", "")
-                    value = attr_dict.get("value", "")
-                    # Match address0, address1, ... but NOT address_subnet0
-                    if name.startswith("address") and "_" not in name:
-                        idx = name[len("address"):]
-                        if idx.isdigit():
-                            addr_map[idx] = value
-
-                elif tag == "select":
-                    name = attr_dict.get("name", "")
-                    if name.startswith("address_subnet"):
-                        idx = name[len("address_subnet"):]
-                        if idx.isdigit():
-                            self._in_select = idx
-
-                elif tag == "option":
-                    if self._in_select is not None:
-                        # Check if this option is selected
-                        is_selected = ("selected" in attr_dict or
-                                       attr_dict.get("selected") == "selected")
-                        if is_selected:
-                            value = attr_dict.get("value", "")
-                            if value.isdigit():
-                                subnet_map[self._in_select] = value
-
-            def handle_endtag(self, tag):
-                if tag == "select":
-                    self._in_select = None
-
-        parser = _AliasHTMLParser()
-        try:
-            parser.feed(html)
-        except Exception:
-            logger.warning("HTML parser encountered an error, falling back to partial results")
-
-        # Build full CIDR strings
-        existing_ips = []
-        existing_addrs = []
-        for idx in sorted(addr_map.keys(), key=int):
-            raw_addr = addr_map[idx]
-
-            # If the address field already contains CIDR (e.g. "10.0.0.0/24"),
-            # extract the mask from it — this is the most reliable source.
-            if "/" in raw_addr:
-                parts = raw_addr.split("/", 1)
-                addr = parts[0]
-                mask = parts[1]
-            else:
-                addr = raw_addr
-                # Use the subnet select value, default to 32
-                mask = subnet_map.get(idx, "32")
-
-            existing_ips.append(f"{addr}/{mask}")
-            existing_addrs.append(addr)
-
-        logger.debug("Parsed %d alias entries (addrs=%s, subnets=%s): %s",
-                      len(existing_ips), list(addr_map.keys()),
-                      list(subnet_map.keys()), existing_ips)
-        return existing_ips, existing_addrs
-
-    def _build_alias_form_data(self, alias_name: str, ips: list, alias_id: str = None) -> dict:
+    def _build_alias_form_data(self, alias_name: str, ips: list, alias_id: str = None,
+                               details: dict = None, descr: str = None) -> dict:
         """Build POST form data for saving a pfSense alias.
-
-        Sends address and subnet mask as separate form fields, matching
-        how pfSense's own JavaScript submits the alias edit form.
 
         Args:
             alias_name: Name of the alias.
-            ips: List of IP/CIDR strings (e.g. ['10.0.0.0/24', '1.2.3.4/32']).
+            ips: List of IP/CIDR strings; a bare address is a host entry.
             alias_id: Existing alias ID for updates, or None for new aliases.
+            details: Entry descriptions to keep, by ``_entry_key``.
+            descr: Alias description to keep.
 
         Returns:
             Dict of form data ready to POST.
+
+        Raises:
+            DeviceError: If pfSense cannot hold that many entries.
         """
+        if len(ips) > self.MAX_ALIAS_ENTRIES:
+            raise DeviceError("capacity", f"A pfSense alias holds at most "
+                              f"{self.MAX_ALIAS_ENTRIES} entries; {len(ips)} are needed")
         data = {
             "__csrf_magic": self.csrf_token,
             "name": alias_name,
             "origname": alias_name,
-            "descr": "SOC IP Blocker managed alias",
+            "descr": descr or "SOC IP Blocker managed alias",
             "type": "network",
             "tab": "network",
             "save": "Save",
@@ -282,565 +585,444 @@ class PfSenseClient:
         if alias_id is not None:
             data["id"] = alias_id
 
-        for i, ip in enumerate(ips):
-            if "/" not in ip:
-                ip = f"{ip}/32"
-            addr, mask = self._split_ip_mask(ip)
-            # Send address and subnet as separate fields — this is how
-            # pfSense's own form JavaScript submits alias entries.
+        pairs = []
+        for ip in ips:
+            try:
+                addr, mask = self._split_ip_mask(ip)
+            except ValueError:
+                addr, mask = ip, ""  # host name or nested alias
+            pairs.append((addr, mask))
+
+        if len(pairs) > self.MAX_ENTRY_ROWS:
+            # pfSense splits an address box on spaces and reads each mask
+            data["address0"] = " ".join(f"{a}/{m}" if m else a for a, m in pairs)
+            data["detail0"] = self.ENTRY_DETAIL
+            return data
+
+        for i, (ip, (addr, mask)) in enumerate(zip(ips, pairs)):
             data[f"address{i}"] = addr
             data[f"address_subnet{i}"] = mask
-            data[f"detail{i}"] = "SOC blocked entry"
+            data[f"detail{i}"] = (details or {}).get(_entry_key(ip)) or self.ENTRY_DETAIL
 
         return data
 
     def add_null_route(self, ip_address: str) -> bool:
-        """Add a static route to null for the given IP via the web interface.
-
-        Creates a static route on pfSense that routes the blocked IP
-        to a null/reject gateway, effectively dropping all traffic.
+        """Add a null route for one IP.
 
         Args:
-            ip_address: IPv4 or IPv6 address to null-route.
+            ip_address: IPv4 or IPv6 address or range to null-route.
 
         Returns:
-            True if the route was added successfully.
+            True if the IP is blocked, by a new route or one already there.
 
         Raises:
-            PfSenseError: If the operation fails.
+            PfSenseError: If the route could not be added.
         """
-        try:
-            self._ensure_session()
-
-            # Check if route already exists (dedup)
-            routes_list_url = self._get_url("/system_routes.php")
-            resp = self.session.get(routes_list_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Check for existing route — handle both plain IPs and CIDR
-            addr, mask = self._split_ip_mask(ip_address)
-            route_check = f"{addr}/{mask}"
-            if route_check in resp.text:
-                logger.debug("Null route for %s already exists on %s, skipping", ip_address, self.host)
-                return True
-
-            # GET the static route edit page to get a fresh CSRF token
-            route_url = self._get_url("/system_routes_edit.php")
-            resp = self.session.get(route_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Submit the static route form
-            gateway = self._get_gateway(ip_address)
-            route_data = {
-                "__csrf_magic": self.csrf_token,
-                "network": addr,
-                "network_subnet": mask,
-                "gateway": gateway,
-                "descr": f"SOC IP Blocker - blocked {ip_address}",
-                "disabled": "",
-                "save": "Save",
-                "apply": "Apply Changes",
-            }
-            resp = self.session.post(route_url, data=route_data, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Apply changes
-            routes_url = self._get_url("/system_routes.php")
-            resp = self.session.get(routes_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            apply_data = {
-                "__csrf_magic": self.csrf_token,
-                "apply": "Apply Changes",
-            }
-            resp = self.session.post(routes_url, data=apply_data, timeout=30)
-            resp.raise_for_status()
-
-            logger.info("Added null route for %s on %s", ip_address, self.host)
-            return True
-
-        except requests.RequestException as e:
-            raise PfSenseError(
-                f"Failed to add null route for {ip_address} on {self.host}: {e}"
-            ) from e
+        return self._change_one(ip_address, self.add_null_routes_bulk)
 
     def remove_null_route(self, ip_address: str) -> bool:
-        """Remove a static null route for the given IP via the web interface.
-
-        Finds the route matching the IP on the static routes page and deletes it.
+        """Remove the application's null route for one IP.
 
         Args:
-            ip_address: IPv4 or IPv6 address whose null route to remove.
+            ip_address: IPv4 or IPv6 address or range.
 
         Returns:
-            True if the route was removed successfully.
+            True if no owned route is left. Manual routes are not touched.
 
         Raises:
-            PfSenseError: If the operation fails or route is not found.
+            PfSenseError: If the route could not be removed.
         """
+        return self._change_one(ip_address, self.remove_null_routes_bulk)
+
+    def _change_one(self, ip_address: str, bulk) -> bool:
         try:
-            self._ensure_session()
-
-            # GET the static routes list page
-            routes_url = self._get_url("/system_routes.php")
-            resp = self.session.get(routes_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Find the route ID for this IP by parsing rows
-            route_id = None
-            rows = re.split(r'<tr[^>]*>', resp.text)
-            # Handle both plain IPs and CIDR — use _split_ip_mask for correct default
-            addr, mask = self._split_ip_mask(ip_address)
-            route_search = f"{addr}/{mask}"
-            # Escape dots and slashes for regex word-boundary matching
-            route_pattern = re.compile(re.escape(route_search))
-            for row in rows:
-                if route_pattern.search(row):
-                    # Try multiple patterns pfSense uses for delete links
-                    id_match = re.search(r'act=del&amp;id=(\d+)', row)
-                    if not id_match:
-                        id_match = re.search(r'act=del&id=(\d+)', row)
-                    if not id_match:
-                        # Some pfSense versions use data attributes or JS
-                        id_match = re.search(r'data-id=["\'](\d+)["\']', row)
-                    if not id_match:
-                        # Try finding the row index from a checkbox or hidden input
-                        id_match = re.search(r'name=["\']route(\d+)["\']', row)
-                    if id_match:
-                        route_id = id_match.group(1)
-                        break
-
-            if route_id is None:
-                raise PfSenseError(
-                    f"Null route for {ip_address} not found on {self.host}"
-                )
-
-            # Delete the route - try POST first (newer pfSense), fall back to GET
-            try:
-                delete_data = {
-                    "__csrf_magic": self.csrf_token,
-                    "act": "del",
-                    "id": route_id,
-                }
-                resp = self.session.post(routes_url, data=delete_data, timeout=30)
-                resp.raise_for_status()
-                self._refresh_csrf(resp.text)
-            except Exception:
-                # Fall back to GET-based delete
-                delete_url = self._get_url(
-                    f"/system_routes.php?act=del&id={route_id}"
-                )
-                resp = self.session.get(delete_url, timeout=30)
-                resp.raise_for_status()
-                self._refresh_csrf(resp.text)
-
-            # Apply changes
-            apply_data = {
-                "__csrf_magic": self.csrf_token,
-                "apply": "Apply Changes",
-            }
-            resp = self.session.post(routes_url, data=apply_data, timeout=30)
-            resp.raise_for_status()
-
-            logger.info("Removed null route for %s on %s", ip_address, self.host)
-            return True
-
-        except requests.RequestException as e:
+            result = bulk([ip_address])
+        except DeviceError as e:
+            raise PfSenseError(str(e)) from e
+        if result["failed"]:
             raise PfSenseError(
-                f"Failed to remove null route for {ip_address} on {self.host}: {e}"
-            ) from e
+                f"Null route change for {ip_address} failed on {self.host}: "
+                f"{result['failed'][0]['error']}")
+        return True
 
     def add_null_routes_bulk(self, ip_addresses: list) -> dict:
-        """Add multiple null routes in a single session to minimize transactions.
-
-        Reuses the same authenticated session for all route additions and
-        applies changes only once at the end.
-
-        Args:
-            ip_addresses: List of IPv4/IPv6 addresses or CIDRs to null-route.
-
-        Returns:
-            Dict with 'success' (list of IPs added), 'failed' (list of
-            {'ip': str, 'error': str} dicts), and 'skipped' (already existed).
-        """
-        results = {"success": [], "failed": [], "skipped": []}
-        if not ip_addresses:
-            return results
-
-        try:
-            self._ensure_session()
-
-            # Fetch routes page once to check existing routes
-            routes_list_url = self._get_url("/system_routes.php")
-            resp = self.session.get(routes_list_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-            existing_text = resp.text
-
-            added_any = False
-            for ip_address in ip_addresses:
-                try:
-                    # Check if route already exists
-                    check_addr, check_mask = self._split_ip_mask(ip_address)
-                    route_check = f"{check_addr}/{check_mask}"
-                    if route_check in existing_text:
-                        logger.debug(
-                            "Null route for %s already exists on %s, skipping",
-                            ip_address, self.host,
-                        )
-                        results["skipped"].append(ip_address)
-                        continue
-
-                    # GET the edit page for a fresh CSRF token
-                    route_url = self._get_url("/system_routes_edit.php")
-                    resp = self.session.get(route_url, timeout=30)
-                    resp.raise_for_status()
-                    self._refresh_csrf(resp.text)
-
-                    addr, mask = self._split_ip_mask(ip_address)
-                    gateway = self._get_gateway(ip_address)
-
-                    route_data = {
-                        "__csrf_magic": self.csrf_token,
-                        "network": addr,
-                        "network_subnet": mask,
-                        "gateway": gateway,
-                        "descr": f"SOC IP Blocker - blocked {ip_address}",
-                        "disabled": "",
-                        "save": "Save",
-                        "apply": "Apply Changes",
-                    }
-                    resp = self.session.post(route_url, data=route_data, timeout=30)
-                    resp.raise_for_status()
-                    self._refresh_csrf(resp.text)
-
-                    results["success"].append(ip_address)
-                    added_any = True
-                    logger.debug("Added null route for %s on %s", ip_address, self.host)
-
-                except (requests.RequestException, PfSenseError) as e:
-                    results["failed"].append({"ip": ip_address, "error": str(e)})
-                    logger.warning(
-                        "Failed to add null route for %s on %s: %s",
-                        ip_address, self.host, e,
-                    )
-
-            # Apply changes once at the end if any routes were added
-            if added_any:
-                try:
-                    routes_url = self._get_url("/system_routes.php")
-                    resp = self.session.get(routes_url, timeout=30)
-                    resp.raise_for_status()
-                    self._refresh_csrf(resp.text)
-
-                    apply_data = {
-                        "__csrf_magic": self.csrf_token,
-                        "apply": "Apply Changes",
-                    }
-                    resp = self.session.post(routes_url, data=apply_data, timeout=30)
-                    resp.raise_for_status()
-                except requests.RequestException as e:
-                    logger.error("Failed to apply route changes on %s: %s", self.host, e)
-
-            logger.info(
-                "Bulk add null routes on %s: %d added, %d skipped, %d failed",
-                self.host, len(results["success"]),
-                len(results["skipped"]), len(results["failed"]),
-            )
-            return results
-
-        except requests.RequestException as e:
-            raise PfSenseError(
-                f"Failed to bulk add null routes on {self.host}: {e}"
-            ) from e
+        """Add owned null routes. See ``_change_routes`` for the result."""
+        return self._change_routes(ip_addresses, "add")
 
     def remove_null_routes_bulk(self, ip_addresses: list) -> dict:
-        """Remove multiple null routes in a single session to minimize transactions.
+        """Remove owned null routes. See ``_change_routes`` for the result."""
+        return self._change_routes(ip_addresses, "remove")
 
-        Reuses the same authenticated session. For each IP, re-fetches the routes
-        page to get current route IDs (since pfSense re-indexes after each deletion),
-        then deletes and applies changes once at the end.
-
-        Args:
-            ip_addresses: List of IPv4/IPv6 addresses or CIDRs to remove.
+    def _change_routes(self, ip_addresses: list, action: str) -> dict:
+        """Classify and apply an add or remove for a list of IPs in one session.
 
         Returns:
-            Dict with 'success' (list of IPs removed), 'failed' (list of
-            {'ip': str, 'error': str} dicts), and 'skipped' (not found).
+            Dict with 'success', 'skipped', 'failed' ({ip, error}) and, when a
+            manual route blocks an IP, 'notes' ({ip: route text}).
+
+        Raises:
+            DeviceError: If the routes page cannot be read or parsed, or the
+                session fails part way. It carries the confirmed IPs.
         """
         results = {"success": [], "failed": [], "skipped": []}
         if not ip_addresses:
             return results
 
+        wanted = {}  # network -> requested spellings
+        for ip in ip_addresses:
+            try:
+                wanted.setdefault(parse_destination(ip), []).append(ip)
+            except ValueError:
+                results["failed"].append({"ip": ip, "error": "Not an IP address or range"})
+
+        unapplied = []  # IPs whose result only holds once changes are applied
+        pending = False
+
+        def report(network, outcome, note=None, error=None, needs_apply=False):
+            for ip in wanted[network]:
+                if outcome == "failed":
+                    results["failed"].append({"ip": ip, "error": error})
+                else:
+                    results[outcome].append(ip)
+                if needs_apply:
+                    unapplied.append(ip)
+                if note is not None:
+                    results.setdefault("notes", {})[ip] = note.text
+
+        try:
+            table, page = self._read_routes()
+            # A change saved by an earlier, failed run may still wait for "apply"
+            pending, changed = page.pending, False
+            for network in wanted:
+                step = self._add_route if action == "add" else self._remove_route
+                changed |= step(network, table, report, pending)
+                table = self._latest_table
+            if changed or pending:
+                try:
+                    error = self._apply_route_changes()
+                except DeviceError as e:  # nothing unapplied is confirmed
+                    for outcome in ("success", "skipped"):
+                        setattr(e, outcome, [i for i in results[outcome] if i not in unapplied])
+                    e.failed = results["failed"]
+                    raise
+                if error:
+                    for outcome in ("success", "skipped"):
+                        results[outcome] = [i for i in results[outcome] if i not in unapplied]
+                    results["failed"].extend({"ip": i, "error": error} for i in unapplied)
+        except (requests.RequestException, PfSenseError) as e:
+            failure = _device_error(e, f"Route {action} failed on {self.host}")
+            # pfSense removes a deleted route at once; a saved add waits for "apply"
+            held = unapplied if action == "add" or pending else []
+            failure.success = [i for i in results["success"] if i not in held]
+            failure.skipped = [i for i in results["skipped"] if i not in held]
+            failure.failed = results["failed"]
+            raise failure from e
+
+        logger.info("Bulk %s on %s: %d changed, %d skipped, %d failed", action, self.host,
+                    len(results["success"]), len(results["skipped"]), len(results["failed"]))
+        return results
+
+    def _read_routes(self) -> tuple:
+        """Fetch and parse the static routes page."""
         try:
             self._ensure_session()
-            routes_url = self._get_url("/system_routes.php")
+        except PfSenseError:
+            self.session = None  # do not reuse a session that never logged in
+            raise
+        resp = self.session.get(self._get_url("/system_routes.php"), timeout=30)
+        return self._read_response(resp)
 
-            removed_any = False
-            for ip_address in ip_addresses:
-                try:
-                    # Use _split_ip_mask for correct default mask
-                    search_addr, search_mask = self._split_ip_mask(ip_address)
-                    route_search = f"{search_addr}/{search_mask}"
+    def _read_response(self, resp) -> tuple:
+        """Parse a response that must be the routes page, and keep its row ids."""
+        resp.raise_for_status()
+        self._refresh_csrf(resp.text)
+        if "usernamefld" in resp.text and "passwordfld" in resp.text:
+            self.session = None
+            raise PfSenseError(f"Login failed for {self.host}: session was not accepted")
+        table, page = _parse_routes_page(resp.text)
+        self._latest_table = table
+        return table, page
 
-                    # Re-fetch routes page each time to get current IDs
-                    resp = self.session.get(routes_url, timeout=30)
-                    resp.raise_for_status()
-                    self._refresh_csrf(resp.text)
-                    rows = re.split(r'<tr[^>]*>', resp.text)
+    def _add_route(self, network, table: RouteTable, report, pending: bool) -> bool:
+        """Add one destination. Returns True if the configuration changed."""
+        self._latest_table = table
+        decision = classify_add(network, table)
+        if decision.action == CONFLICT:
+            report(network, "failed", error=self._conflict_error(decision.route))
+            return False
+        if decision.action == SKIP:
+            # An owned route saved earlier may not be in effect yet
+            report(network, "skipped", decision.route,
+                   needs_apply=pending and decision.route is None)
+            return False
 
-                    route_pattern = re.compile(re.escape(route_search))
-                    route_id = None
-                    for row in rows:
-                        if route_pattern.search(row):
-                            id_match = re.search(r'act=del&amp;id=(\d+)', row)
-                            if not id_match:
-                                id_match = re.search(r'act=del&id=(\d+)', row)
-                            if not id_match:
-                                id_match = re.search(r'data-id=["\'](\d+)["\']', row)
-                            if not id_match:
-                                id_match = re.search(r'name=["\']route(\d+)["\']', row)
-                            if id_match:
-                                route_id = id_match.group(1)
-                                break
+        changed = False
+        if any(r.owned for r in table.at(network)):  # disabled owned route: replace it
+            error = self._delete_owned(network)
+            if error:
+                report(network, "failed", error=error)
+                return False
+            changed = True
 
-                    if route_id is None:
-                        logger.debug(
-                            "Null route for %s not found on %s, skipping",
-                            ip_address, self.host,
-                        )
-                        results["skipped"].append(ip_address)
-                        continue
+        edit_url = self._get_url("/system_routes_edit.php")
+        resp = self.session.get(edit_url, timeout=30)
+        resp.raise_for_status()
+        self._refresh_csrf(resp.text)
+        destination = str(network)
+        resp = self.session.post(edit_url, data={
+            "__csrf_magic": self.csrf_token,
+            "network": str(network.network_address),
+            "network_subnet": str(network.prefixlen),
+            "gateway": self._get_gateway(destination),
+            "descr": f"{ROUTE_TAG} {destination}",
+            "save": "Save",
+        }, timeout=30)
+        resp.raise_for_status()
 
-                    # Delete the route
-                    try:
-                        delete_data = {
-                            "__csrf_magic": self.csrf_token,
-                            "act": "del",
-                            "id": route_id,
-                        }
-                        resp = self.session.post(routes_url, data=delete_data, timeout=30)
-                        resp.raise_for_status()
-                        self._refresh_csrf(resp.text)
-                    except Exception:
-                        delete_url = self._get_url(
-                            f"/system_routes.php?act=del&id={route_id}"
-                        )
-                        resp = self.session.get(delete_url, timeout=30)
-                        resp.raise_for_status()
-                        self._refresh_csrf(resp.text)
+        form = _FormErrors()
+        form.feed(resp.text)
+        if form.rejected:
+            self._refresh_csrf(resp.text)
+            error = "pfSense rejected the route: " + ("; ".join(form.messages) or "unknown error")
+            conflicts = [r for r in self._latest_table.at(network) if not r.owned]
+            if conflicts:
+                error += f" (conflicting route: {conflicts[0].text})"
+            report(network, "failed", error=error)
+            return changed
 
-                    results["success"].append(ip_address)
-                    removed_any = True
-                    logger.debug("Removed null route for %s on %s", ip_address, self.host)
+        saved, _ = self._read_response(resp)
+        if not any(r.owned and not r.disabled for r in saved.at(network)):
+            report(network, "failed", error="pfSense did not save the route")
+            return changed
+        report(network, "success", needs_apply=True)
+        return True
 
-                except (requests.RequestException, PfSenseError) as e:
-                    results["failed"].append({"ip": ip_address, "error": str(e)})
-                    logger.warning(
-                        "Failed to remove null route for %s on %s: %s",
-                        ip_address, self.host, e,
-                    )
+    def _remove_route(self, network, table: RouteTable, report, pending: bool) -> bool:
+        """Remove one destination. Returns True if the configuration changed."""
+        self._latest_table = table
+        decision = classify_remove(network, table)
+        if not decision.owned:
+            report(network, "skipped", decision.note,
+                   needs_apply=pending and decision.note is None)
+            return False
+        error = self._delete_owned(network)
+        if error:
+            report(network, "failed", error=error)
+            return False
+        report(network, "success", decision.note, needs_apply=True)
+        return True
 
-            # Apply changes once at the end if any routes were removed
-            if removed_any:
-                try:
-                    resp = self.session.get(routes_url, timeout=30)
-                    resp.raise_for_status()
-                    self._refresh_csrf(resp.text)
+    def _delete_owned(self, network) -> Optional[str]:
+        """Delete the owned routes of *network*, using ids from the latest page.
 
-                    apply_data = {
-                        "__csrf_magic": self.csrf_token,
-                        "apply": "Apply Changes",
-                    }
-                    resp = self.session.post(routes_url, data=apply_data, timeout=30)
-                    resp.raise_for_status()
-                except requests.RequestException as e:
-                    logger.error("Failed to apply route changes on %s: %s", self.host, e)
+        Returns:
+            None once no owned route is left, otherwise an error message.
+        """
+        owned = [r for r in self._latest_table.at(network) if r.owned]
+        while owned:
+            resp = self.session.post(self._get_url("/system_routes.php"), data={
+                "__csrf_magic": self.csrf_token,
+                "act": "del",
+                "id": owned[0].ref,
+            }, timeout=30)
+            table, _ = self._read_response(resp)  # the returned page has the new ids
+            left = [r for r in table.at(network) if r.owned]
+            if len(left) >= len(owned):
+                return "pfSense did not delete the route"
+            owned = left
+        return None
 
-            logger.info(
-                "Bulk remove null routes on %s: %d removed, %d skipped, %d failed",
-                self.host, len(results["success"]),
-                len(results["skipped"]), len(results["failed"]),
-            )
-            return results
+    def _apply_route_changes(self) -> Optional[str]:
+        """Apply saved route changes.
 
-        except requests.RequestException as e:
-            raise PfSenseError(
-                f"Failed to bulk remove null routes on {self.host}: {e}"
-            ) from e
+        Returns:
+            None on success, else why pfSense did not apply them.
 
+        Raises:
+            DeviceError: If the call failed (unreachable, timeout, auth, TLS).
+        """
+        try:
+            resp = self.session.post(self._get_url("/system_routes.php"), data={
+                "__csrf_magic": self.csrf_token,
+                "apply": "Apply Changes",
+            }, timeout=30)
+            _, page = self._read_response(resp)
+            if page.applied:
+                return None
+            error = "pfSense reported a problem applying the route changes"
+        except (requests.RequestException, PfSenseError) as e:
+            failure = _device_error(e, f"Applying the route changes failed on {self.host}")
+            if failure.kind != "rejected":
+                raise failure from e
+            error = f"Applying the route changes failed: {e}"
+        logger.error("%s on %s", error, self.host)
+        return error
+
+    @staticmethod
+    def _conflict_error(route: Route) -> str:
+        return f"A manual route already exists for this destination: {route.text}"
+
+
+    def _get_page(self, path: str) -> str:
+        """GET a page of the logged-in web interface."""
+        return self._check_page(self.session.get(self._get_url(path), timeout=30))
+
+    def _post_page(self, path: str, data: dict) -> str:
+        """POST a form, adding the CSRF token."""
+        return self._check_page(self.session.post(
+            self._get_url(path), data={**data, "__csrf_magic": self.csrf_token}, timeout=30))
+
+    def _check_page(self, resp) -> str:
+        resp.raise_for_status()
+        self._refresh_csrf(resp.text)
+        if "usernamefld" in resp.text and "passwordfld" in resp.text:
+            self.session = None
+            raise PfSenseError(f"Login failed for {self.host}: session was not accepted")
+        return resp.text
+
+    def _start_session(self) -> None:
+        try:
+            self._ensure_session()
+        except PfSenseError:
+            self.session = None  # do not reuse a session that never logged in
+            raise
+
+    def _apply(self, path: str) -> None:
+        """Apply saved changes; raise PfSenseError unless pfSense confirms it."""
+        html = self._post_page(path, {"apply": "Apply Changes"})
+        if not _page_flags(html).applied:
+            raise PfSenseError(f"pfSense did not confirm applying the changes on {self.host}")
+
+    def _find_alias(self, alias_name: str) -> tuple:
+        """Return (alias id or None, whether changes wait for "apply").
+
+        None means the alias list was read and has no alias of that name.
+        """
+        html = self._get_page("/firewall_aliases.php")
+        listing = _AliasList()
+        listing.feed(html)
+        if not listing.complete:
+            raise PfSenseError(f"Unrecognised alias list page on {self.host}")
+        alias_id = listing.aliases.get(alias_name)
+        if alias_id is None and alias_name in listing.aliases:
+            raise PfSenseError(f"Alias '{alias_name}' has no edit link on {self.host}")
+        return alias_id, _page_flags(html).pending
+
+    def _read_alias(self, alias_name: str, alias_id: str) -> tuple:
+        """Return (entries as [(entry, description)], alias description)."""
+        form = _AliasForm()
+        form.feed(self._get_page(f"/firewall_aliases_edit.php?id={alias_id}"))
+        if not form.complete or form.fields["name"] != alias_name:
+            raise PfSenseError(f"Unrecognised edit page for alias '{alias_name}' on {self.host}")
+        if form.fields.get("type") not in ("host", "network"):
+            raise DeviceError("config", f"Alias '{alias_name}' on {self.host} "
+                              "is not a host or network alias")
+        return form.entries(), form.fields.get("descr")
+
+    def _save_alias(self, alias_name: str, ips: list, alias_id: str = None,
+                    details: dict = None, descr: str = None) -> None:
+        """Save the alias and read it back. Does not apply."""
+        path = "/firewall_aliases_edit.php" + (f"?id={alias_id}" if alias_id is not None else "")
+        self._get_page(path)  # fresh CSRF token
+        html = self._post_page(path, self._build_alias_form_data(
+            alias_name, ips, alias_id, details, descr))
+        form = _FormErrors()
+        form.feed(html)
+        if form.rejected:
+            raise PfSenseError("pfSense rejected the alias: "
+                               + ("; ".join(form.messages) or "unknown error"))
+        saved_id, _ = self._find_alias(alias_name)
+        saved = self._read_alias(alias_name, saved_id)[0] if saved_id is not None else None
+        if saved is None or {_entry_key(e) for e, _ in saved} != {_entry_key(i) for i in ips}:
+            raise PfSenseError(f"pfSense did not save alias '{alias_name}' as sent")
 
     def ensure_alias_exists(self, alias_name: str, ips: List[str]) -> bool:
-        """Create or update a pfSense alias with the given IP list.
-
-        If the alias already exists, it is updated with the new IP list.
-        If it doesn't exist, a new alias is created.
+        """Create a pfSense alias, or replace its entries with the given list.
 
         Args:
             alias_name: Name of the alias (e.g. 'soc_blocklist').
-            ips: List of IP addresses to include in the alias.
+            ips: Every IP address the alias must hold.
 
         Returns:
-            True if the alias was created/updated successfully.
+            True once the alias is saved and applied.
 
         Raises:
-            PfSenseError: If the operation fails.
+            PfSenseError: If the alias cannot be read, saved or applied.
+                Nothing is written after a failed read.
         """
         try:
-            self._ensure_session()
-
-            # Check if alias already exists by loading the alias list page
-            aliases_url = self._get_url("/firewall_aliases.php")
-            resp = self.session.get(aliases_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Look for existing alias edit link
-            alias_id = None
-            pattern = re.compile(
-                rf'firewall_aliases_edit\.php\?id=(\d+).*?{re.escape(alias_name)}|'
-                rf'{re.escape(alias_name)}.*?firewall_aliases_edit\.php\?id=(\d+)',
-                re.DOTALL,
-            )
-            match = pattern.search(resp.text)
-            if match:
-                alias_id = match.group(1) or match.group(2)
-
-            # Build the alias edit URL
+            self._start_session()
+            alias_id, _ = self._find_alias(alias_name)
+            details, descr = {}, None
             if alias_id is not None:
-                edit_url = self._get_url(f"/firewall_aliases_edit.php?id={alias_id}")
-            else:
-                edit_url = self._get_url("/firewall_aliases_edit.php")
-
-            # GET the edit page for a fresh CSRF token
-            resp = self.session.get(edit_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Build form data — CIDR embedded in address fields
-            alias_data = self._build_alias_form_data(alias_name, ips, alias_id)
-
-            resp = self.session.post(edit_url, data=alias_data, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Apply changes
-            apply_data = {
-                "__csrf_magic": self.csrf_token,
-                "apply": "Apply Changes",
-            }
-            resp = self.session.post(aliases_url, data=apply_data, timeout=30)
-            resp.raise_for_status()
-
-            logger.info(
-                "Alias '%s' ensured with %d IPs on %s",
-                alias_name, len(ips), self.host,
-            )
-            return True
-
-        except requests.RequestException as e:
+                entries, descr = self._read_alias(alias_name, alias_id)
+                details = {_entry_key(e): d for e, d in entries}
+            self._save_alias(alias_name, ips, alias_id, details, descr)
+            self._apply("/firewall_aliases.php")
+        except (requests.RequestException, DeviceError) as e:
             raise PfSenseError(
                 f"Failed to ensure alias '{alias_name}' on {self.host}: {e}"
             ) from e
+        logger.info("Alias '%s' ensured with %d IPs on %s", alias_name, len(ips), self.host)
+        return True
+
+    def _merge_alias(self, alias_name: str, ip_addresses: list, action: str,
+                     must_exist: bool = False) -> dict:
+        """Add or remove entries, keeping every other entry of the alias.
+
+        Entries are compared with their masks. Only an alias missing from a
+        readable alias list counts as empty.
+
+        Returns:
+            Dict with 'success', 'skipped' and 'failed' ({ip, error}).
+        """
+        results = {"success": [], "failed": [], "skipped": []}
+        wanted = {}  # network -> requested spellings
+        for ip in ip_addresses:
+            try:
+                wanted.setdefault(parse_destination(ip), []).append(ip)
+            except ValueError:
+                results["failed"].append({"ip": ip, "error": "Not an IP address or range"})
+
+        self._start_session()
+        alias_id, pending = self._find_alias(alias_name)
+        entries, descr = [], None
+        if alias_id is not None:
+            entries, descr = self._read_alias(alias_name, alias_id)
+        elif must_exist:
+            raise PfSenseError(f"Alias '{alias_name}' not found on {self.host}")
+
+        present = {_entry_key(e) for e, _ in entries}
+        for network, ips in wanted.items():
+            changes = (network not in present) == (action == "add")
+            results["success" if changes else "skipped"].extend(ips)
+
+        if results["success"]:
+            if action == "add":
+                merged = [e for e, _ in entries] + [
+                    ips[0] for network, ips in wanted.items() if network not in present]
+            else:
+                merged = [e for e, _ in entries if _entry_key(e) not in wanted]
+            self._save_alias(alias_name, merged, alias_id,
+                             {_entry_key(e): d for e, d in entries}, descr)
+        # A change saved by an earlier, failed run may still wait for "apply"
+        if results["success"] or pending:
+            self._apply("/firewall_aliases.php")
+        return results
 
     def add_ip_to_alias(self, alias_name: str, ip_address: str) -> bool:
         """Add a single IP to an existing pfSense alias.
 
-        Loads the current alias, appends the new IP, and saves.
-
-        Args:
-            alias_name: Name of the alias.
-            ip_address: IP address to add.
-
         Returns:
-            True if the IP was added successfully.
+            True if the alias holds the IP.
 
         Raises:
             PfSenseError: If the operation fails or alias not found.
         """
-        try:
-            self._ensure_session()
-
-            # Find the alias ID
-            aliases_url = self._get_url("/firewall_aliases.php")
-            resp = self.session.get(aliases_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            pattern = re.compile(
-                rf'firewall_aliases_edit\.php\?id=(\d+).*?{re.escape(alias_name)}|'
-                rf'{re.escape(alias_name)}.*?firewall_aliases_edit\.php\?id=(\d+)',
-                re.DOTALL,
-            )
-            match = pattern.search(resp.text)
-            if not match:
-                raise PfSenseError(
-                    f"Alias '{alias_name}' not found on {self.host}"
-                )
-
-            alias_id = match.group(1) or match.group(2)
-
-            # Load the alias edit page to get current IPs
-            edit_url = self._get_url(f"/firewall_aliases_edit.php?id={alias_id}")
-            resp = self.session.get(edit_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Parse existing alias entries (handles any HTML attribute order)
-            existing_ips, existing_addrs = self._parse_alias_entries(resp.text)
-
-            search_addr, _ = self._split_ip_mask(ip_address)
-
-            # Skip if IP already exists in the alias
-            if search_addr in existing_addrs:
-                logger.debug(
-                    "IP %s already in alias '%s' on %s, skipping",
-                    ip_address, alias_name, self.host,
-                )
-                return True
-
-            # Add the new IP — existing_ips already has full CIDR
-            all_ips = existing_ips + [ip_address]
-
-            # Rebuild and submit the form — CIDR embedded in address fields
-            alias_data = self._build_alias_form_data(alias_name, all_ips, alias_id)
-
-            resp = self.session.post(edit_url, data=alias_data, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Apply changes
-            apply_data = {
-                "__csrf_magic": self.csrf_token,
-                "apply": "Apply Changes",
-            }
-            resp = self.session.post(aliases_url, data=apply_data, timeout=30)
-            resp.raise_for_status()
-
-            logger.info(
-                "Added %s to alias '%s' on %s",
-                ip_address, alias_name, self.host,
-            )
-            return True
-
-        except requests.RequestException as e:
-            raise PfSenseError(
-                f"Failed to add {ip_address} to alias '{alias_name}' on {self.host}: {e}"
-            ) from e
+        return self._change_alias_entry(alias_name, ip_address, "add")
 
     def remove_ip_from_alias(self, alias_name: str, ip_address: str) -> bool:
         """Remove a single IP from a pfSense alias.
-
-        Loads the current alias, removes the IP, and saves.
-
-        Args:
-            alias_name: Name of the alias.
-            ip_address: IP address to remove.
 
         Returns:
             True if the IP was removed successfully.
@@ -848,74 +1030,80 @@ class PfSenseClient:
         Raises:
             PfSenseError: If the operation fails or alias/IP not found.
         """
+        return self._change_alias_entry(alias_name, ip_address, "remove")
+
+    def _change_alias_entry(self, alias_name: str, ip_address: str, action: str) -> bool:
+        context = f"Failed to {action} {ip_address} in alias '{alias_name}' on {self.host}"
         try:
-            self._ensure_session()
+            result = self._merge_alias(alias_name, [ip_address], action, must_exist=True)
+        except (requests.RequestException, DeviceError) as e:
+            raise PfSenseError(f"{context}: {e}") from e
+        if result["failed"]:
+            raise PfSenseError(f"{context}: {result['failed'][0]['error']}")
+        if action == "remove" and result["skipped"]:
+            raise PfSenseError(f"IP {ip_address} not found in alias '{alias_name}' on {self.host}")
+        return True
 
-            # Find the alias ID
-            aliases_url = self._get_url("/firewall_aliases.php")
-            resp = self.session.get(aliases_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
+    def object_exists(self) -> bool:
+        """True if the alias of this client's name is on the device."""
+        self._start_session()
+        return self._find_alias(self.alias_name)[0] is not None
 
-            pattern = re.compile(
-                rf'firewall_aliases_edit\.php\?id=(\d+).*?{re.escape(alias_name)}|'
-                rf'{re.escape(alias_name)}.*?firewall_aliases_edit\.php\?id=(\d+)',
-                re.DOTALL,
-            )
-            match = pattern.search(resp.text)
-            if not match:
-                raise PfSenseError(
-                    f"Alias '{alias_name}' not found on {self.host}"
-                )
+    def remove_object(self) -> None:
+        """Delete the alias. pfSense refuses while something refers to it."""
+        self.remove_alias(self.alias_name)
 
-            alias_id = match.group(1) or match.group(2)
+    def repoint_floating_rules(self, old: str, new: str) -> None:
+        """Edit the application's floating rules that reference *old* in place.
 
-            # Load the alias edit page to get current IPs
-            edit_url = self._get_url(f"/firewall_aliases_edit.php?id={alias_id}")
-            resp = self.session.get(edit_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
+        Every other setting of each rule is submitted as the edit page holds it.
 
-            # Parse existing alias entries (handles any HTML attribute order)
-            existing_ips, existing_addrs = self._parse_alias_entries(resp.text)
+        Raises:
+            PfSenseError: If a rule cannot be read or saved, or still refers to *old*.
+        """
+        self._start_session()
+        rules_path = "/firewall_rules.php?if=FloatingRules"
+        html = self._get_page(rules_path)
+        for _, rule_id in _own_rules(html, old):
+            if not rule_id:
+                raise PfSenseError(f"A floating rule on {self.host} has no edit link")
+            path = f"/firewall_rules_edit.php?id={rule_id}"
+            form = _RuleForm()
+            form.feed(self._get_page(path))
+            data = form.fields
+            targets = [key for key in ("src", "dst") if data.get(key) == old]
+            if not targets:
+                raise PfSenseError(f"Unrecognised rule edit page on {self.host}")
+            data.update(dict.fromkeys(targets, new))
+            if "descr" in data:
+                data["descr"] = data["descr"].replace(f"({old})", f"({new})")
+            data.update(id=rule_id, save="Save")
+            self._create_single_floating_rule(data, path)
+        self._apply(rules_path)
+        if _own_rules(self._get_page(rules_path), old):
+            raise PfSenseError(f"A floating rule on {self.host} still refers to '{old}'")
 
-            search_addr, _ = self._split_ip_mask(ip_address)
+    def _include_ipv6(self, rules: list) -> bool:
+        """Change IPv4-only rules of the application to IPv4+IPv6, in place.
 
-            if search_addr not in existing_addrs:
-                raise PfSenseError(
-                    f"IP {ip_address} not found in alias '{alias_name}' on {self.host}"
-                )
+        An IPv4 rule ignores the IPv6 entries of the alias. Returns True if a
+        rule was saved, so that the change still has to be applied.
+        """
+        ipv4_only = [i for text, i in rules if re.search(r"\bIPv4(?![+\w])", text)]
+        for rule_id in ipv4_only:
+            if not rule_id:
+                raise PfSenseError(f"A floating rule on {self.host} has no edit link")
+            path = f"/firewall_rules_edit.php?id={rule_id}"
+            form = _RuleForm()
+            form.feed(self._get_page(path))
+            if form.fields.get("ipprotocol") != "inet":
+                raise PfSenseError(f"Unrecognised rule edit page on {self.host}")
+            self._create_single_floating_rule(
+                {**form.fields, "ipprotocol": "inet46", "id": rule_id, "save": "Save"}, path)
+        return bool(ipv4_only)
 
-            # Remove the IP (compare by address part, keep full CIDR for remaining)
-            updated_ips = [ip for ip, addr in zip(existing_ips, existing_addrs) if addr != search_addr]
-
-            # Rebuild and submit the form — CIDR embedded in address fields
-            alias_data = self._build_alias_form_data(alias_name, updated_ips, alias_id)
-
-            resp = self.session.post(edit_url, data=alias_data, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Apply changes
-            apply_data = {
-                "__csrf_magic": self.csrf_token,
-                "apply": "Apply Changes",
-            }
-            resp = self.session.post(aliases_url, data=apply_data, timeout=30)
-            resp.raise_for_status()
-
-            logger.info(
-                "Removed %s from alias '%s' on %s",
-                ip_address, alias_name, self.host,
-            )
-            return True
-
-        except requests.RequestException as e:
-            raise PfSenseError(
-                f"Failed to remove {ip_address} from alias '{alias_name}' on {self.host}: {e}"
-            ) from e
-
-    def _create_single_floating_rule(self, rule_data: dict) -> None:
+    def _create_single_floating_rule(self, rule_data: dict,
+                                     path: str = "/firewall_rules_edit.php") -> None:
         """Submit a single floating rule form to pfSense.
 
         Args:
@@ -925,7 +1113,7 @@ class PfSenseClient:
             PfSenseError: If the form submission fails or pfSense returns errors.
         """
         # GET the rule edit page for a fresh CSRF token
-        rule_url = self._get_url("/firewall_rules_edit.php")
+        rule_url = self._get_url(path)
         resp = self.session.get(rule_url, timeout=30)
         resp.raise_for_status()
         self._refresh_csrf(resp.text)
@@ -982,18 +1170,20 @@ class PfSenseClient:
             PfSenseError: If the operation fails.
         """
         try:
-            self._ensure_session()
+            self._start_session()
 
             # Check if floating rules already exist
-            floating_url = self._get_url("/firewall_rules.php?if=FloatingRules")
-            resp = self.session.get(floating_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
+            rules_path = "/firewall_rules.php?if=FloatingRules"
+            html = self._get_page(rules_path)
 
-            has_inbound = "SOC IP Blocker" in resp.text and "Inbound block" in resp.text
-            has_outbound = "SOC IP Blocker" in resp.text and "Outbound block" in resp.text
+            own = _own_rules(html, alias_name)
+            has_inbound = any("Inbound block" in text for text, _ in own)
+            has_outbound = any("Outbound block" in text for text, _ in own)
 
             if has_inbound and has_outbound:
+                # An earlier apply may have failed
+                if self._include_ipv6(own) or _page_flags(html).pending:
+                    self._apply(rules_path)
                 logger.info("Floating rules already exist for alias '%s' on %s, skipping", alias_name, self.host)
                 return True
 
@@ -1002,7 +1192,7 @@ class PfSenseClient:
                 inbound_data = {
                     "type": "block",
                     "interface[]": ["any"],
-                    "ipprotocol": "inet",
+                    "ipprotocol": "inet46",
                     "proto": "any",
                     "srctype": "single",
                     "src": alias_name,
@@ -1021,7 +1211,7 @@ class PfSenseClient:
                 outbound_data = {
                     "type": "block",
                     "interface[]": ["any"],
-                    "ipprotocol": "inet",
+                    "ipprotocol": "inet46",
                     "proto": "any",
                     "srctype": "any",
                     "dsttype": "single",
@@ -1036,17 +1226,14 @@ class PfSenseClient:
                 self._create_single_floating_rule(outbound_data)
 
             # --- Apply changes on the floating rules page ---
-            floating_url = self._get_url("/firewall_rules.php?if=FloatingRules")
-            resp = self.session.get(floating_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
+            self._get_page(rules_path)
+            self._apply(rules_path)
 
-            apply_data = {
-                "__csrf_magic": self.csrf_token,
-                "apply": "Apply Changes",
-            }
-            resp = self.session.post(floating_url, data=apply_data, timeout=30)
-            resp.raise_for_status()
+            saved = [text for text, _ in _own_rules(self._get_page(rules_path), alias_name)]
+            if not all(any(kind in text for text in saved)
+                       for kind in ("Inbound block", "Outbound block")):
+                raise PfSenseError(
+                    f"pfSense did not save the floating rules for '{alias_name}' on {self.host}")
 
             logger.info(
                 "Created inbound + outbound floating block rules for alias '%s' on %s",
@@ -1062,8 +1249,8 @@ class PfSenseClient:
     def remove_floating_rules(self, alias_name: str) -> bool:
         """Remove SOC IP Blocker floating rules from pfSense.
 
-        Finds and deletes all floating rules whose description contains
-        'SOC IP Blocker'.
+        Finds and deletes the floating rules marked 'SOC IP Blocker' that
+        reference the alias.
 
         Args:
             alias_name: Name of the alias referenced by the rules.
@@ -1075,21 +1262,17 @@ class PfSenseClient:
             PfSenseError: If the operation fails.
         """
         try:
-            self._ensure_session()
+            self._start_session()
 
-            floating_url = self._get_url("/firewall_rules.php?if=FloatingRules")
+            rules_path = "/firewall_rules.php?if=FloatingRules"
+            floating_url = self._get_url(rules_path)
             resp = self.session.get(floating_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
+            self._check_page(resp)  # a login page must not read as "no rules"
 
-            # Find rule IDs that match SOC IP Blocker
-            rows = re.split(r'<tr[^>]*>', resp.text)
-            rule_ids = []
-            for row in rows:
-                if "SOC IP Blocker" in row:
-                    id_match = re.search(r'act=del[^"\']*id=(\d+)', row)
-                    if id_match:
-                        rule_ids.append(id_match.group(1))
+            own = _own_rules(resp.text, alias_name)
+            if any(not i for _, i in own):
+                raise PfSenseError(f"A floating rule on {self.host} has no delete link")
+            rule_ids = [i for _, i in own]
 
             if not rule_ids:
                 logger.info("No SOC IP Blocker floating rules found on %s", self.host)
@@ -1116,21 +1299,11 @@ class PfSenseClient:
                 logger.debug("Deleted floating rule ID %s on %s", rule_id, self.host)
 
             # Apply changes
-            resp = self.session.get(floating_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            apply_data = {
-                "__csrf_magic": self.csrf_token,
-                "apply": "Apply Changes",
-            }
-            resp = self.session.post(floating_url, data=apply_data, timeout=30)
-            resp.raise_for_status()
+            self._get_page(rules_path)
+            self._apply(rules_path)
 
             # Verify rules were actually removed
-            resp = self.session.get(floating_url, timeout=30)
-            resp.raise_for_status()
-            if "SOC IP Blocker" in resp.text:
+            if _own_rules(self._get_page(rules_path), alias_name):
                 logger.warning("SOC IP Blocker rules still present after deletion attempt on %s", self.host)
                 raise PfSenseError(
                     f"Failed to remove floating rules on {self.host}: rules still present after deletion"
@@ -1159,85 +1332,47 @@ class PfSenseClient:
             PfSenseError: If the operation fails or alias not found.
         """
         try:
-            self._ensure_session()
-
-            aliases_url = self._get_url("/firewall_aliases.php")
-            resp = self.session.get(aliases_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Find alias ID
-            pattern = re.compile(
-                rf'firewall_aliases_edit\.php\?id=(\d+).*?{re.escape(alias_name)}|'
-                rf'{re.escape(alias_name)}.*?firewall_aliases_edit\.php\?id=(\d+)',
-                re.DOTALL,
-            )
-            match = pattern.search(resp.text)
-            if not match:
+            self._start_session()
+            alias_id, _ = self._find_alias(alias_name)
+            if alias_id is None:
                 logger.info("Alias '%s' not found on %s, nothing to remove", alias_name, self.host)
                 return True
 
-            alias_id = match.group(1) or match.group(2)
             logger.info("Found alias '%s' with ID %s on %s, removing", alias_name, alias_id, self.host)
-
             # pfSense 16.0+ requires POST for deletions (usepost attribute)
-            delete_data = {
-                "__csrf_magic": self.csrf_token,
-                "act": "del",
-                "tab": "ip",
-                "id": alias_id,
-            }
-            logger.debug("Deleting alias '%s' (ID %s) via POST on %s", alias_name, alias_id, self.host)
-            resp = self.session.post(aliases_url, data=delete_data, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            # Apply changes
-            apply_data = {
-                "__csrf_magic": self.csrf_token,
-                "apply": "Apply Changes",
-            }
-            resp = self.session.post(aliases_url, data=apply_data, timeout=30)
-            resp.raise_for_status()
-
-            # Verify alias was removed
-            resp = self.session.get(aliases_url, timeout=30)
-            resp.raise_for_status()
-            if alias_name in resp.text:
-                logger.warning("Alias '%s' still present after deletion attempt on %s", alias_name, self.host)
+            self._post_page("/firewall_aliases.php", {"act": "del", "tab": "ip", "id": alias_id})
+            if self._find_alias(alias_name)[0] is not None:
                 raise PfSenseError(
                     f"Failed to remove alias '{alias_name}' on {self.host}: alias still present after deletion"
                 )
+            self._apply("/firewall_aliases.php")
 
             logger.info("Removed alias '%s' on %s", alias_name, self.host)
             return True
 
-        except PfSenseError:
-            raise
         except requests.RequestException as e:
             raise PfSenseError(
                 f"Failed to remove alias '{alias_name}' on {self.host}: {e}"
             ) from e
 
+    def probe(self) -> ProbeResult:
+        """Log in with a new session and say why that failed, if it did."""
+        def check():
+            self.session = None
+            try:
+                self.login(timeout=10)
+            except PfSenseError as e:
+                self.session = None
+                raise _device_error(e, f"Health check failed on {self.host}") from e
+
+        return probe_call(check, f"Health check failed on {self.host}")
+
     def check_health(self) -> bool:
-        """Check if pfSense web interface is reachable.
+        """Return True if the web interface is reachable and accepts the login."""
+        return self.probe().kind is None
 
-        Performs a simple GET to the login page and returns True if HTTP 200.
-
-        Returns:
-            True if the pfSense web interface is reachable, False otherwise.
-        """
-        try:
-            session = requests.Session()
-            session.verify = self.verify_ssl
-            resp = session.get(self._get_url("/index.php"), timeout=30)
-            return resp.status_code == 200
-        except requests.RequestException:
-            return False
     def get_alias_entries(self, alias_name: str) -> set:
         """Retrieve current entries from a pfSense alias for reconciliation.
-
-        Navigates to the alias edit page and parses the current IP entries.
 
         Args:
             alias_name: Name of the alias to query.
@@ -1246,99 +1381,80 @@ class PfSenseClient:
             Set of IP/CIDR strings currently in the alias.
 
         Raises:
-            PfSenseError: If the alias is not found or the operation fails.
+            PfSenseError: If the alias is not found or cannot be read.
         """
         try:
-            self._ensure_session()
-
-            # Find the alias ID from the aliases list page
-            aliases_url = self._get_url("/firewall_aliases.php")
-            resp = self.session.get(aliases_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            pattern = re.compile(
-                rf'firewall_aliases_edit\.php\?id=(\d+).*?{re.escape(alias_name)}|'
-                rf'{re.escape(alias_name)}.*?firewall_aliases_edit\.php\?id=(\d+)',
-                re.DOTALL,
-            )
-            match = pattern.search(resp.text)
-            if not match:
-                raise PfSenseError(
-                    f"Alias '{alias_name}' not found on {self.host}"
-                )
-
-            alias_id = match.group(1) or match.group(2)
-
-            # Load the alias edit page and parse entries
-            edit_url = self._get_url(f"/firewall_aliases_edit.php?id={alias_id}")
-            resp = self.session.get(edit_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            existing_ips, _ = self._parse_alias_entries(resp.text)
-
-            logger.debug(
-                "Retrieved %d entries from alias '%s' on %s",
-                len(existing_ips), alias_name, self.host,
-            )
-            return set(existing_ips)
-
-        except PfSenseError:
-            raise
-        except requests.RequestException as e:
+            self._start_session()
+            alias_id, _ = self._find_alias(alias_name)
+            if alias_id is None:
+                raise PfSenseError(f"Alias '{alias_name}' not found on {self.host}")
+            entries, _ = self._read_alias(alias_name, alias_id)
+        except (requests.RequestException, DeviceError) as e:
             raise PfSenseError(
                 f"Failed to get alias entries for '{alias_name}' on {self.host}: {e}"
             ) from e
+        logger.debug("Retrieved %d entries from alias '%s' on %s",
+                     len(entries), alias_name, self.host)
+        return {entry for entry, _ in entries}
 
-    def get_static_routes(self) -> set:
-        """Retrieve current null/blackhole static routes for reconciliation.
-
-        Navigates to the static routes page and parses routes that use
-        Null4/Null6 gateways (blackhole routes managed by SOC IP Blocker).
-
-        Returns:
-            Set of IP/CIDR strings that have null routes.
+    def get_route_table(self) -> RouteTable:
+        """Read the static routes, telling owned routes from manual ones.
 
         Raises:
-            PfSenseError: If the operation fails.
+            PfSenseError: If the page cannot be read or parsed.
         """
         try:
-            self._ensure_session()
-
-            routes_url = self._get_url("/system_routes.php")
-            resp = self.session.get(routes_url, timeout=30)
-            resp.raise_for_status()
-            self._refresh_csrf(resp.text)
-
-            routes = set()
-            rows = re.split(r'<tr[^>]*>', resp.text)
-            for row in rows:
-                # Only match rows with null gateway (blackhole routes)
-                if not re.search(r'Null[46]', row, re.IGNORECASE):
-                    continue
-                # Extract the network/CIDR from the row
-                # pfSense displays routes as "x.x.x.x/mask" in table cells
-                ip_match = re.search(
-                    r'(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/\d{1,2})',
-                    row,
-                )
-                if ip_match:
-                    routes.add(ip_match.group(1))
-
-            logger.debug(
-                "Retrieved %d null routes from %s", len(routes), self.host,
-            )
-            return routes
-
+            table, _ = self._read_routes()
         except requests.RequestException as e:
             raise PfSenseError(
                 f"Failed to get static routes from {self.host}: {e}"
             ) from e
+        return table
+
+    def read_block_state(self) -> tuple:
+        """Read both places a block can be: the static routes and the alias.
+
+        Returns:
+            ``(route table, alias entries, unapplied)``. A missing alias has no
+            entries. *unapplied* is True while either page still waits for
+            "Apply Changes", so what it lacks may still be in force.
+
+        Raises:
+            DeviceError: If either cannot be read completely.
+        """
+        try:
+            table, page = self._read_routes()
+            alias_id, pending = self._find_alias(self.alias_name)
+            entries = []
+            if alias_id is not None:
+                entries, _ = self._read_alias(self.alias_name, alias_id)
+        except (requests.RequestException, PfSenseError) as e:
+            raise _device_error(e, f"Reading blocks failed on {self.host}") from e
+        return table, {entry for entry, _ in entries}, page.pending or pending
+
+    def get_static_routes(self) -> set:
+        """Retrieve current null routes for reconciliation.
+
+        Returns the destinations of all enabled Null4 and Null6 routes,
+        manual ones included.
+
+        Returns:
+            Set of CIDR strings that have null routes.
+
+        Raises:
+            PfSenseError: If the page cannot be read or parsed.
+        """
+        try:
+            table, _ = self._read_routes()
+        except requests.RequestException as e:
+            raise PfSenseError(
+                f"Failed to get static routes from {self.host}: {e}"
+            ) from e
+        routes = {str(r.network) for r in table.routes() if r.null and not r.disabled}
+        logger.debug("Retrieved %d null routes from %s", len(routes), self.host)
+        return routes
 
     # --- BaseDeviceClient adapter methods ---
-
-    ALIAS_NAME = "soc_blocklist"
 
     def add_rules_bulk(self, ip_addresses: list) -> dict:
         """Adapter for BaseDeviceClient interface.
@@ -1359,55 +1475,26 @@ class PfSenseClient:
         return self.remove_null_routes_bulk(ip_addresses)
 
     def _add_via_alias(self, ip_addresses: list) -> dict:
-        """Add IPs using the read-merge-write alias approach."""
-        failed = []
+        """Add IPs to the alias and make sure the floating rules use it.
+
+        Raises:
+            DeviceError: If the alias cannot be read, saved or applied, or the
+                rules cannot be ensured. Nothing is written after a failed read.
+        """
         try:
-            try:
-                current_entries = self.get_alias_entries(self.ALIAS_NAME)
-            except Exception:
-                current_entries = set()
-
-            merged = set(current_entries)
-            current_addrs = {e.split("/")[0] for e in current_entries}
-
-            for ip in ip_addresses:
-                addr = ip.split("/")[0] if "/" in ip else ip
-                if addr not in current_addrs:
-                    merged.add(ip if "/" in ip else f"{ip}/32")
-                    current_addrs.add(addr)
-
-            self.ensure_alias_exists(self.ALIAS_NAME, list(merged))
-            try:
-                self.create_floating_rule(self.ALIAS_NAME)
-            except Exception as exc:
-                logger.warning("Failed to ensure floating rule: %s", exc)
-
-        except Exception:
-            failed = list(ip_addresses)
-
-        return {"success": [ip for ip in ip_addresses if ip not in failed],
-                "failed": failed, "skipped": []}
+            results = self._merge_alias(self.alias_name, ip_addresses, "add")
+            self.create_floating_rule(self.alias_name)
+        except (requests.RequestException, PfSenseError) as e:
+            raise _device_error(e, f"Alias add failed on {self.host}") from e
+        return results
 
     def _remove_via_alias(self, ip_addresses: list) -> dict:
-        """Remove IPs using the read-merge-write alias approach."""
-        failed = []
+        """Remove IPs from the alias. A missing alias leaves nothing to remove.
+
+        Raises:
+            DeviceError: As for ``_add_via_alias``.
+        """
         try:
-            try:
-                current_entries = self.get_alias_entries(self.ALIAS_NAME)
-            except Exception:
-                current_entries = set()
-
-            remove_addrs = {(ip.split("/")[0] if "/" in ip else ip) for ip in ip_addresses}
-            remaining = [e for e in current_entries
-                         if (e.split("/")[0] if "/" in e else e) not in remove_addrs]
-
-            self.ensure_alias_exists(self.ALIAS_NAME, remaining)
-
-        except Exception:
-            failed = list(ip_addresses)
-
-        return {"success": [ip for ip in ip_addresses if ip not in failed],
-                "failed": failed, "skipped": []}
-
-
-
+            return self._merge_alias(self.alias_name, ip_addresses, "remove")
+        except (requests.RequestException, PfSenseError) as e:
+            raise _device_error(e, f"Alias remove failed on {self.host}") from e

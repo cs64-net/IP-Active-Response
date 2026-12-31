@@ -27,8 +27,6 @@
     .summary-pill.completed { background: rgba(16,185,129,0.15); color: #34d399; }
     .summary-pill.failed { background: rgba(239,68,68,0.15); color: #f87171; }
     .summary-pill.cancelled { background: rgba(156,163,175,0.15); color: #9ca3af; }
-    .filter-btn.active { opacity: 1; }
-    .filter-btn:not(.active) { opacity: 0.5; }
     .table th {
         font-weight: 600;
         font-size: 0.8rem;
@@ -44,29 +42,23 @@
         font-size: 0.75rem;
         opacity: 0.5;
     }
-    .pagination-controls {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 0.25rem;
-        padding: 1rem 0;
-        flex-wrap: wrap;
-    }
-    .pagination-controls .page-info {
-        font-size: 0.85rem;
-        opacity: 0.6;
-        margin: 0 0.75rem;
-    }
-    .pagination-controls .btn { min-width: 2.25rem; }
 </style>
 {% endblock %}
 
 {% block content %}
+<h1 class="page-title">Log</h1>
+<ul class="nav nav-tabs mb-3" role="tablist">
+    <li class="nav-item" role="presentation"><button type="button" class="nav-link active" data-bs-toggle="tab" data-bs-target="#tabOperations" role="tab">Operations</button></li>
+    <li class="nav-item" role="presentation"><button type="button" class="nav-link" id="audit-tab" data-bs-toggle="tab" data-bs-target="#tabAudit" role="tab">Audit log</button></li>
+</ul>
+<div class="tab-content">
+<div class="tab-pane fade show active" id="tabOperations" role="tabpanel">
 <div class="card ops-card mb-4">
     <div class="card-header d-flex justify-content-between align-items-center">
         <h5 class="mb-0"><i class="bi bi-journal-text me-2"></i>Operations Log</h5>
         <div class="d-flex align-items-center gap-3">
             <span class="auto-refresh-indicator"><i class="bi bi-arrow-repeat me-1"></i>Auto-refresh: 5s</span>
+            <button class="btn btn-sm btn-outline-secondary" id="dismiss-all-btn"><i class="bi bi-x-lg me-1"></i>Dismiss All Failed</button>
             <button class="btn btn-sm btn-outline-danger" id="cancel-all-btn"><i class="bi bi-stop-circle me-1"></i>Cancel All</button>
             <button class="btn btn-sm btn-outline-primary" id="refresh-ops-btn"><i class="bi bi-arrow-clockwise me-1"></i>Refresh</button>
         </div>
@@ -81,56 +73,28 @@
             <span class="summary-pill cancelled"><i class="bi bi-stop-circle"></i> <span id="sum-cancelled">0</span> Cancelled</span>
         </div>
 
-        <!-- Filters + Search -->
-        <div class="d-flex flex-wrap gap-2 mb-3 align-items-center justify-content-between">
-            <div class="d-flex flex-wrap gap-2">
-                <button class="btn btn-sm btn-outline-light filter-btn active" data-status="">All</button>
-                <button class="btn btn-sm btn-outline-info filter-btn" data-status="in_progress">In Progress</button>
-                <button class="btn btn-sm btn-outline-warning filter-btn" data-status="pending">Pending</button>
-                <button class="btn btn-sm btn-outline-success filter-btn" data-status="completed">Completed</button>
-                <button class="btn btn-sm btn-outline-danger filter-btn" data-status="failed">Failed</button>
-                <button class="btn btn-sm btn-outline-secondary filter-btn" data-status="cancelled">Cancelled</button>
-            </div>
-            <input type="text" id="ops-search" class="form-control form-control-sm" style="max-width:250px" placeholder="Search operations...">
-        </div>
+        <div id="ops-retry-result" class="alert alert-info py-2 small d-none" role="status"></div>
 
-        <!-- Table -->
-        <div class="table-responsive">
-            <table class="table table-hover mb-0">
-                <thead>
-                    <tr>
-                        <th>ID</th>
-                        <th>Device</th>
-                        <th>Action</th>
-                        <th>IP Addresses</th>
-                        <th>Status</th>
-                        <th>Attempts</th>
-                        <th>Created</th>
-                        <th>Error</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody id="ops-tbody">
-                    <tr><td colspan="9" class="text-center text-muted py-4">Loading...</td></tr>
-                </tbody>
-            </table>
-        </div>
+        <div id="ops-only" class="small mb-2 d-none">Showing one operation. <a href="{{ url_for('operations.operations_log') }}">Show all</a></div>
 
-        <!-- Pagination -->
-        <div class="d-flex align-items-center justify-content-between flex-wrap px-3 py-2">
-            <div class="d-flex align-items-center gap-2">
-                <label for="ops-page-size" class="small text-muted mb-0">Show</label>
-                <select id="ops-page-size" class="form-select form-select-sm" style="width:auto">
-                    <option value="25" selected>25</option>
-                    <option value="50">50</option>
-                    <option value="100">100</option>
-                    <option value="500">500</option>
-                </select>
-                <span class="small text-muted mb-0">per page</span>
-            </div>
-            <div id="ops-pagination" class="pagination-controls mb-0 py-0"></div>
-        </div>
+        <div id="ops-list"></div>
     </div>
+</div>
+
+<div class="card ops-card mb-4 d-none" id="ops-detail">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <h6 class="mb-0 text-break" id="ops-detail-title"></h6>
+        <button type="button" class="btn-close" id="ops-detail-close" aria-label="Close details"></button>
+    </div>
+    <div class="card-body"><div id="ops-detail-list"></div></div>
+</div>
+</div>
+<div class="tab-pane fade" id="tabAudit" role="tabpanel">
+    <div class="card ops-card mb-4">
+        <div class="card-header"><h5 class="mb-0"><i class="bi bi-clipboard-check me-2"></i>Audit Log</h5></div>
+        <div class="card-body"><div id="audit-list"></div></div>
+    </div>
+</div>
 </div>
 {% endblock %}
 
@@ -138,232 +102,366 @@
 <script>
 (function() {
     var REFRESH_INTERVAL = 5000;
-    var PAGE_SIZE = 25;
-    var currentFilter = '';
-    var searchTerm = '';
-    var currentPage = 1;
-    var allOps = [];
-    var filteredOps = [];
+    var STATUSES = {
+        in_progress: {label: 'In Progress', colour: 'info', icon: 'bi-arrow-repeat'},
+        pending: {label: 'Pending', colour: 'warning', icon: 'bi-clock'},
+        completed: {label: 'Completed', colour: 'success', icon: 'bi-check-circle'},
+        failed: {label: 'Failed', colour: 'danger', icon: 'bi-x-circle'},
+        cancelled: {label: 'Cancelled', colour: 'secondary', icon: 'bi-stop-circle'}
+    };
 
-    var tbody = document.getElementById('ops-tbody');
-    var searchInput = document.getElementById('ops-search');
-    var paginationDiv = document.getElementById('ops-pagination');
-    var pageSizeSelect = document.getElementById('ops-page-size');
+    var detail = null;  // the open drill-down list
+    var detailBox = document.getElementById('ops-detail');
 
-    function escHtml(str) {
-        if (!str) return '';
-        return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    // Every value is set as text, never as markup.
+    function node(tag, className, content) {
+        var element = document.createElement(tag);
+        if (className) element.className = className;
+        if (content !== undefined && content !== null) element.textContent = content;
+        return element;
+    }
+
+    function button(colour, iconName, label, title, focus, onClick) {
+        var element = node('button', 'btn btn-sm btn-outline-' + colour + ' me-1 mb-1');
+        element.type = 'button';
+        element.title = title;
+        element.setAttribute('aria-label', title);
+        element.dataset.focus = focus;
+        if (iconName) element.append(node('i', 'bi ' + iconName));
+        if (label) element.append(' ' + label);
+        element.addEventListener('click', function() { onClick(element); });
+        return element;
+    }
+
+    function showResult(message) {
+        var box = document.getElementById('ops-retry-result');
+        box.textContent = message;
+        box.classList.remove('d-none');
+    }
+
+    function post(control, url, body, failure) {
+        control.disabled = true;
+        fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: body ? JSON.stringify(body) : undefined
+        })
+            .then(function(r) { return r.json(); })
+            .then(function(data) { control.disabled = false; showResult(data.message); fetchOps(); })
+            .catch(function() { control.disabled = false; showResult(failure); });
+    }
+
+    function retryButton(label, title, body) {
+        return button('info', 'bi-arrow-counterclockwise', label, title, 'retry ' + JSON.stringify(body),
+            function(control) { post(control, '/api/retry', body, 'Retry failed.'); });
+    }
+
+    function dismissButton(label, title, body) {
+        return button('secondary', 'bi-x-lg', label, title, 'dismiss ' + JSON.stringify(body),
+            function(control) { post(control, '/api/failures/dismiss', body, 'Dismiss failed.'); });
+    }
+
+    function cancelButton(url, title) {
+        return button('warning', 'bi-stop-circle', '', title, 'cancel ' + url,
+            function(control) { post(control, url, null, 'Cancel failed.'); });
+    }
+
+    function itemButtons(cell, deviceId, ip, action) {
+        var body = {scope: 'item', device_id: deviceId, ip: ip, action: action};
+        cell.append(retryButton('', 'Retry this IP on this device', body),
+                    dismissButton('', 'Dismiss this failure', body));
     }
 
     function statusBadge(status) {
-        var map = {
-            'in_progress': '<span class="badge bg-info bg-opacity-25 status-badge"><i class="bi bi-arrow-repeat me-1"></i>In Progress</span>',
-            'pending': '<span class="badge bg-warning bg-opacity-25 status-badge"><i class="bi bi-clock me-1"></i>Pending</span>',
-            'completed': '<span class="badge bg-success bg-opacity-25 status-badge"><i class="bi bi-check-circle me-1"></i>Completed</span>',
-            'failed': '<span class="badge bg-danger bg-opacity-25 status-badge"><i class="bi bi-x-circle me-1"></i>Failed</span>',
-            'cancelled': '<span class="badge bg-secondary bg-opacity-25 status-badge"><i class="bi bi-stop-circle me-1"></i>Cancelled</span>'
-        };
-        return map[status] || '<span class="badge bg-secondary status-badge">' + escHtml(status) + '</span>';
+        var info = STATUSES[status] || {label: status, colour: 'secondary', icon: 'bi-question-circle'};
+        var badge = node('span', 'badge bg-' + info.colour + ' bg-opacity-25 status-badge');
+        badge.append(node('i', 'bi ' + info.icon + ' me-1'), info.label);
+        return badge;
     }
 
-    function formatIPs(ips) {
-        if (!ips || ips.length === 0) return '<span class="text-muted">—</span>';
-        if (ips.length <= 3) return '<span class="ip-list">' + ips.map(escHtml).join(', ') + '</span>';
-        return '<span class="ip-list">' + ips.slice(0, 3).map(escHtml).join(', ') + '</span>'
-             + '<br><small class="text-muted">+' + (ips.length - 3) + ' more</small>';
+    function actionBadge(action) {
+        return node('span', 'badge bg-opacity-25 ' + (action === 'add' ? 'bg-success' : 'bg-danger'), action);
     }
 
-    // Apply search + status filter, then paginate
-    function applyFilters() {
-        var term = searchTerm.toLowerCase();
-        filteredOps = allOps.filter(function(op) {
-            // Status filter
-            if (currentFilter && op.status !== currentFilter) return false;
-            // Search filter
-            if (term) {
-                var haystack = [
-                    String(op.id), op.device_hostname || '', op.action || '',
-                    (op.ip_addresses || []).join(' '), op.status || '',
-                    op.created_at || '', op.error_message || ''
-                ].join(' ').toLowerCase();
-                if (haystack.indexOf(term) === -1) return false;
-            }
-            return true;
+    function ipSummary(ips, total) {
+        var box = node('div');
+        if (!total) return node('span', 'text-muted', '\u2014');
+        box.append(node('span', 'ip-list', ips.slice(0, 3).join(', ')));
+        if (total > 3) box.append(node('small', 'd-block text-muted', '+' + (total - 3) + ' more'));
+        return box;
+    }
+
+    // ── Drill-down ──
+    function openDetail(title, options) {
+        var holder = node('div');
+        document.getElementById('ops-detail-list').replaceChildren(holder);  // a new list each time
+        document.getElementById('ops-detail-title').textContent = title;
+        detailBox.classList.remove('d-none');
+        options.pageSize = 25;
+        detail = ui.list(holder, options);
+        detailBox.scrollIntoView({block: 'nearest'});
+    }
+
+    document.getElementById('ops-detail-close').addEventListener('click', function() {
+        detail = null;
+        detailBox.classList.add('d-none');
+        document.getElementById('ops-detail-list').replaceChildren();
+    });
+
+    // The IPs of an operation, optionally of one category and one device
+    function openItems(operationId, category, deviceId) {
+        var params = {operation_id: operationId};
+        if (category) params.category = category;
+        if (deviceId) params.device_id = deviceId;
+        openDetail('Operation ' + operationId + (category ? ': ' + category : ''), {
+            url: '/api/push-status/items?' + new URLSearchParams(params),
+            search: 'Search device, IP or error',
+            empty: 'No matching items.',
+            columns: [
+                {label: 'Device', key: 'device', sort: 'device'},
+                {label: 'IP', key: 'ip', sort: 'ip', className: 'ip-list'},
+                {label: 'Action', render: function(item) { return actionBadge(item.action); }},
+                {label: 'Result', render: function(item) { return item.skip_reason ? 'skipped' : item.category; }},
+                {label: 'Error', className: 'text-danger small text-break',
+                 render: function(item) { return item.error_message || ''; }},
+                {label: 'Note', className: 'text-warning small', render: function(item) {
+                    if (item.skip_reason) return 'Skipped: ' + item.skip_reason;
+                    if (!item.note) return '';
+                    return (item.action === 'remove' ? 'Manual route left in place: '
+                        : 'Already blocked by a manual route: ') + item.note;
+                }},
+                {label: 'Actions', render: function(item) {
+                    var cell = node('div');
+                    if (item.category === 'failed') itemButtons(cell, item.device_id, item.ip, item.action);
+                    return cell;
+                }}
+            ]
         });
-
-        var totalPages = Math.max(1, Math.ceil(filteredOps.length / PAGE_SIZE));
-        if (currentPage > totalPages) currentPage = totalPages;
-
-        renderTable();
-        renderPagination();
     }
 
-    function renderTable() {
-        if (filteredOps.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="9" class="text-center text-muted py-4">' +
-                '<i class="bi bi-journal d-block mb-2" style="font-size:2rem;opacity:0.3"></i>' +
-                'No operations found.</td></tr>';
-            return;
+    // One line per queue row (device) of an operation
+    function openRows(operationId) {
+        openDetail('Operation ' + operationId + ': devices', {
+            url: '/api/operations/' + encodeURIComponent(operationId) + '/rows',
+            empty: 'No rows found.',
+            columns: [
+                {label: 'ID', key: 'id'},
+                {label: 'Device', className: 'fw-semibold', render: function(row) { return row.device_hostname; }},
+                {label: 'Action', render: function(row) { return actionBadge(row.action); }},
+                {label: 'IP Addresses', render: rowIps},
+                {label: 'Status', render: function(row) { return statusBadge(row.status); }},
+                {label: 'Attempts', render: function(row) { return row.attempt_count || 0; }},
+                {label: 'Created', className: 'small text-muted', render: function(row) { return row.created_at || '\u2014'; }},
+                {label: 'Error', className: 'error-text text-danger', render: function(row) { return row.error_message || ''; }},
+                {label: 'Actions', render: function(row) {
+                    var cell = node('div');
+                    if (row.cancellable) {
+                        cell.append(cancelButton('/api/operations/' + row.id + '/cancel', 'Cancel this row'));
+                    }
+                    if (row.failed_count) {
+                        cell.append(
+                            retryButton('Operation', 'Retry the failures of this operation',
+                                {scope: 'operation', operation_id: row.operation_id}),
+                            retryButton('Device', 'Retry all failures of this device',
+                                {scope: 'device', device_id: row.device_id}),
+                            dismissButton('Dismiss', 'Dismiss the failures of this operation',
+                                {scope: 'operation', operation_id: row.operation_id}));
+                    }
+                    return cell;
+                }}
+            ]
+        });
+    }
+
+    function rowIps(row) {
+        var cell = node('div');
+        cell.append(ipSummary(row.ip_addresses, row.ip_count));
+        var notes = Object.keys(row.ip_notes).map(function(ip) {
+            return ip + ' (' + row.ip_notes[ip] + ')';
+        });
+        if (notes.length) {
+            if (row.note_count > notes.length) notes.push('+' + (row.note_count - notes.length) + ' more');
+            cell.append(node('div', 'small text-warning', 'Manual route left in place: ' + notes.join(', ')));
         }
-
-        var start = (currentPage - 1) * PAGE_SIZE;
-        var end = Math.min(start + PAGE_SIZE, filteredOps.length);
-        var pageData = filteredOps.slice(start, end);
-
-        var html = '';
-        pageData.forEach(function(op) {
-            var cancelBtn = (op.status === 'pending' || op.status === 'in_progress')
-                ? '<button class="btn btn-sm btn-outline-warning cancel-op-btn" data-id="' + op.id + '" title="Cancel"><i class="bi bi-stop-circle"></i></button>'
-                : '';
-            html += '<tr>' +
-                '<td><code class="small">' + escHtml(String(op.id)) + '</code></td>' +
-                '<td class="fw-semibold">' + escHtml(op.device_hostname || '—') + '</td>' +
-                '<td><span class="badge ' + (op.action === 'add' ? 'bg-success' : 'bg-danger') + ' bg-opacity-25">' + escHtml(op.action) + '</span></td>' +
-                '<td>' + formatIPs(op.ip_addresses) + '</td>' +
-                '<td>' + statusBadge(op.status) + '</td>' +
-                '<td>' + (op.attempt_count || 0) + '</td>' +
-                '<td class="small text-muted">' + escHtml(op.created_at || '—') + '</td>' +
-                '<td class="error-text text-danger">' + escHtml(op.error_message || '') + '</td>' +
-                '<td>' + cancelBtn + '</td>' +
-                '</tr>';
+        var skipped = Object.keys(row.skipped_ips).map(function(ip) {
+            return ip + ' (' + row.skipped_ips[ip] + ')';
         });
-        tbody.innerHTML = html;
-
-        // Bind cancel buttons
-        tbody.querySelectorAll('.cancel-op-btn').forEach(function(btn) {
-            btn.addEventListener('click', function() {
-                var opId = this.dataset.id;
-                this.disabled = true;
-                this.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
-                fetch('/api/operations/' + opId + '/cancel', { method: 'POST' })
-                    .then(function(r) { return r.json(); })
-                    .then(function() { fetchOps(); })
-                    .catch(function() { fetchOps(); });
-            });
+        if (skipped.length) {
+            if (row.skip_count > skipped.length) skipped.push('+' + (row.skip_count - skipped.length) + ' more');
+            cell.append(node('div', 'small text-warning', 'Skipped: ' + skipped.join(', ')));
+        }
+        row.failed_ips.forEach(function(ip) {
+            var line = node('div', 'small text-danger', 'Failed: ');
+            line.append(node('span', 'ip-list me-1', ip));
+            itemButtons(line, row.device_id, ip, row.action);
+            cell.append(line);
         });
+        if (row.failed_count > row.failed_ips.length) {
+            cell.append(button('danger', '', 'Show all ' + row.failed_count + ' failed', 'Show all failed IPs',
+                'failed ' + row.id, function() { openItems(row.operation_id, 'failed', row.device_id); }));
+        }
+        return cell;
     }
 
-    function renderPagination() {
-        var total = filteredOps.length;
-        var totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    // ── Grouped operations ──
+    function deviceCell(op) {
+        if (op.device) return op.device;
+        var parts = Object.keys(STATUSES).filter(function(s) { return op.devices[s]; }).map(function(s) {
+            return op.devices[s] + ' ' + STATUSES[s].label.toLowerCase();
+        });
+        var cell = node('div', '', op.device_count + ' devices');
+        cell.append(node('small', 'd-block text-muted', parts.join(', ')));
+        return cell;
+    }
 
-        if (totalPages <= 1) {
-            paginationDiv.innerHTML = total > 0
-                ? '<span class="page-info">' + total + ' operation' + (total !== 1 ? 's' : '') + '</span>'
-                : '';
-            return;
-        }
-
-        var start = (currentPage - 1) * PAGE_SIZE + 1;
-        var end = Math.min(currentPage * PAGE_SIZE, total);
-
-        var html = '<button class="btn btn-sm btn-outline-light" id="ops-page-prev"' + (currentPage <= 1 ? ' disabled' : '') + '><i class="bi bi-chevron-left"></i></button>';
-
-        var pages = [];
-        if (totalPages <= 7) {
-            for (var i = 1; i <= totalPages; i++) pages.push(i);
+    function ipCell(op) {
+        var cell = node('div');
+        if (op.ips) {
+            cell.append(ipSummary(op.ips, op.ips.length));
         } else {
-            pages.push(1);
-            if (currentPage > 3) pages.push('...');
-            for (var i = Math.max(2, currentPage - 1); i <= Math.min(totalPages - 1, currentPage + 1); i++) {
-                pages.push(i);
-            }
-            if (currentPage < totalPages - 2) pages.push('...');
-            pages.push(totalPages);
+            cell.append(ui.status({counts: op.counts}, {
+                id: op.operation_id,
+                onSelect: function(category) { openItems(op.operation_id, category); }
+            }));
         }
+        if (op.route_notes) {
+            var label = (op.action === 'remove' ? 'Manual route left in place' : 'Already blocked by a manual route')
+                + ': ' + op.route_notes;
+            cell.append(button('warning', '', label, label, 'notes ' + op.operation_id,
+                function() { openItems(op.operation_id, 'succeeded'); }));
+        }
+        var skips = ui.skipText(op.protected_skips);
+        if (skips) {
+            cell.append(button('secondary', '', skips, skips, 'skips ' + op.operation_id,
+                function() { openItems(op.operation_id, 'succeeded'); }));
+        }
+        return cell;
+    }
 
-        pages.forEach(function(p) {
-            if (p === '...') {
-                html += '<span class="btn btn-sm disabled opacity-50">…</span>';
-            } else {
-                html += '<button class="btn btn-sm ' + (p === currentPage ? 'btn-primary' : 'btn-outline-light') + ' ops-page-btn" data-page="' + p + '">' + p + '</button>';
-            }
-        });
+    function actionCell(op) {
+        var cell = node('div');
+        var id = op.operation_id;
+        cell.append(button('light', 'bi-list-ul', '', 'Show devices', 'rows ' + id,
+            function() { openRows(id); }));
+        if (op.cancellable) {
+            cell.append(cancelButton('/api/operations/group/' + encodeURIComponent(id) + '/cancel',
+                'Cancel this operation'));
+        }
+        if (op.counts.failed || op.devices.failed) {
+            var body = {scope: 'operation', operation_id: id};
+            cell.append(retryButton('Operation', 'Retry the failures of this operation', body),
+                        dismissButton('Dismiss', 'Dismiss the failures of this operation', body));
+        }
+        return cell;
+    }
 
-        html += '<button class="btn btn-sm btn-outline-light" id="ops-page-next"' + (currentPage >= totalPages ? ' disabled' : '') + '><i class="bi bi-chevron-right"></i></button>';
-        html += '<span class="page-info">Showing ' + start + '–' + end + ' of ' + total + '</span>';
+    // A summary message links here with ?operation_id=
+    var only = new URLSearchParams(window.location.search).get('operation_id');
+    if (only) document.getElementById('ops-only').classList.remove('d-none');
 
-        paginationDiv.innerHTML = html;
+    var list = ui.list(document.getElementById('ops-list'), {
+        url: '/api/operations' + (only ? '?' + new URLSearchParams({operation_id: only}) : ''),
+        pageSize: 25,
+        sort: 'priority',
+        search: 'Search operations...',
+        empty: 'No operations found.',
+        filters: [{name: 'status', label: 'Status', options: Object.keys(STATUSES).map(function(s) {
+            return {value: s, label: STATUSES[s].label};
+        })}],
+        columns: [
+            {label: 'ID', render: function(op) {
+                var code = node('code', 'small', op.operation_id.slice(0, 8));
+                code.title = op.operation_id;
+                return code;
+            }},
+            {label: 'Device', className: 'fw-semibold text-break', render: deviceCell},
+            {label: 'Action', render: function(op) { return actionBadge(op.action); }},
+            {label: 'IP Addresses', render: ipCell},
+            {label: 'Status', sort: 'priority', render: function(op) { return statusBadge(op.status); }},
+            {label: 'Attempts', key: 'attempt_count'},
+            {label: 'Created', sort: 'created', className: 'small text-muted',
+             render: function(op) { return op.created_at || '\u2014'; }},
+            {label: 'Error', className: 'error-text text-danger',
+             render: function(op) { return op.error_message || ''; }},
+            {label: 'Actions', render: actionCell}
+        ]
+    });
 
-        var prevBtn = document.getElementById('ops-page-prev');
-        var nextBtn = document.getElementById('ops-page-next');
-        if (prevBtn) prevBtn.addEventListener('click', function() { if (currentPage > 1) { currentPage--; applyFilters(); } });
-        if (nextBtn) nextBtn.addEventListener('click', function() { if (currentPage < totalPages) { currentPage++; applyFilters(); } });
-        document.querySelectorAll('.ops-page-btn').forEach(function(btn) {
-            btn.addEventListener('click', function() {
-                currentPage = parseInt(this.getAttribute('data-page'));
-                applyFilters();
+    function loadSummary() {
+        return fetch('/api/operations/summary')
+            .then(function(r) { return r.ok ? r.json() : Promise.reject(); })
+            .then(function(summary) {
+                Object.keys(STATUSES).forEach(function(s) {
+                    document.getElementById('sum-' + s).textContent = summary[s] || 0;
+                });
             });
-        });
     }
 
-    function fetchOps() {
-        fetch('/api/operations')
-            .then(function(r) { return r.json(); })
-            .then(function(data) {
-                // Update summary
-                if (data.summary) {
-                    ['in_progress', 'pending', 'completed', 'failed', 'cancelled'].forEach(function(s) {
-                        var el = document.getElementById('sum-' + s);
-                        if (el) el.textContent = data.summary[s] || 0;
-                    });
-                }
-                allOps = data.operations || [];
-                applyFilters();
-            })
-            .catch(function() {});
-    }
-
-    // Search input
-    searchInput.addEventListener('input', function() {
-        searchTerm = this.value;
-        currentPage = 1;
-        applyFilters();
-    });
-
-    // Page size selector
-    pageSizeSelect.addEventListener('change', function() {
-        PAGE_SIZE = parseInt(this.value);
-        currentPage = 1;
-        applyFilters();
-    });
-
-    // Filter buttons
-    document.querySelectorAll('.filter-btn').forEach(function(btn) {
-        btn.addEventListener('click', function() {
-            document.querySelectorAll('.filter-btn').forEach(function(b) { b.classList.remove('active'); });
-            this.classList.add('active');
-            currentFilter = this.dataset.status;
-            currentPage = 1;
-            applyFilters();
-        });
-    });
-
-    // Cancel All button
-    document.getElementById('cancel-all-btn').addEventListener('click', function() {
-        if (!confirm('Cancel all pending and in-progress operations?')) return;
+    document.getElementById('dismiss-all-btn').addEventListener('click', function() {
         var btn = this;
-        btn.disabled = true;
-        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Cancelling...';
-        fetch('/api/operations/cancel-all', { method: 'POST' })
-            .then(function(r) { return r.json(); })
-            .then(function() {
-                btn.disabled = false;
-                btn.innerHTML = '<i class="bi bi-stop-circle me-1"></i>Cancel All';
-                fetchOps();
-            })
-            .catch(function() {
-                btn.disabled = false;
-                btn.innerHTML = '<i class="bi bi-stop-circle me-1"></i>Cancel All';
-            });
+        ui.confirm('Dismiss all failed and resolved entries? Failed removals are still retried.').then(function(ok) {
+            if (!ok) return;
+            post(btn, '/api/failures/dismiss', {scope: 'all'}, 'Dismiss failed.');
+        });
     });
 
-    // Refresh button
+    document.getElementById('cancel-all-btn').addEventListener('click', function() {
+        var btn = this;
+        ui.confirm('Cancel all pending and in-progress operations?').then(function(ok) {
+            if (!ok) return;
+            post(btn, '/api/operations/cancel-all', null, 'Cancel failed.');
+        });
+    });
+
     document.getElementById('refresh-ops-btn').addEventListener('click', function() { fetchOps(); });
 
-    // Initial load + auto-refresh
-    fetchOps();
-    setInterval(fetchOps, REFRESH_INTERVAL);
+    var fetchOps = ui.poll('operations', function() {
+        return Promise.all([list.refresh(), loadSummary(), detail && detail.refresh()]);
+    }, REFRESH_INTERVAL);
+})();
+
+// Audit log: loaded when its tab is first opened, refreshed only while it is shown.
+(function() {
+    var tab = document.getElementById('audit-tab');
+    var eventTypes = {{ event_types|tojson }};
+    var log = null;
+
+    function details(item) {
+        var box = document.createElement('div');
+        box.className = 'small text-break';
+        function line(value) {
+            if (!value) return;
+            var node = document.createElement('div');
+            node.textContent = value.length >= 500 ? value + '\u2026' : value;
+            box.append(node);
+        }
+        if (item.ip_count) line(item.ip_count + ' IP(s): ' + item.target_ips);
+        line(item.details);
+        return box;
+    }
+
+    tab.addEventListener('shown.bs.tab', function() {
+        if (log) { log.refresh(); return; }
+        log = ui.list(document.getElementById('audit-list'), {
+            url: '/api/audit',
+            sort: '-time',
+            search: 'Search audit log',
+            empty: 'No audit entries found.',
+            filters: [{name: 'event_type', label: 'Event type',
+                       options: eventTypes.map(function(t) { return {value: t, label: t}; })}],
+            columns: [
+                {label: 'Time (UTC)', key: 'time', sort: 'time', className: 'text-nowrap'},
+                {label: 'Event type', key: 'event_type', sort: 'event_type'},
+                {label: 'User', sort: 'user', render: function(item) { return item.user || 'system'; }},
+                {label: 'Action', key: 'action', sort: 'action', className: 'text-break'},
+                {label: 'Device', sort: 'device', render: function(item) { return item.device || '\u2014'; }},
+                {label: 'Details', render: details}
+            ]
+        });
+        ui.poll('audit', function() {
+            return tab.classList.contains('active') ? log.refresh() : null;
+        }, 5000);
+    });
 })();
 </script>
 {% endblock %}

@@ -7,7 +7,17 @@ Adding a new vendor (e.g., Cisco, Fortinet, Palo Alto) requires:
 """
 
 from abc import ABC, abstractmethod
-from typing import Dict, List
+from typing import Dict, List, NamedTuple, Optional
+
+from clients.errors import DeviceError
+
+
+class ProbeResult(NamedTuple):
+    """Outcome of a reachability probe. ``kind`` is None when healthy."""
+
+    reachable: bool
+    kind: Optional[str]
+    message: str
 
 
 class BaseDeviceClient(ABC):
@@ -36,3 +46,26 @@ class BaseDeviceClient(ABC):
     def check_health(self) -> bool:
         """Return True if the device is reachable."""
         ...
+
+    def default_gateway(self) -> List[str]:
+        """The device's default gateway addresses; empty if they are not known."""
+        return []
+
+    def probe(self) -> ProbeResult:
+        """Check the device and say why the check failed.
+
+        This default relies on check_health(), which cannot tell failures
+        apart, so a False result counts as unreachable. Clients that can
+        distinguish the kinds override this method.
+        """
+        try:
+            healthy = self.check_health()
+        except DeviceError as e:
+            return ProbeResult(e.kind != "unreachable", e.kind, str(e))
+        except Exception as e:
+            # Type name only: library messages can carry URLs with API keys.
+            return ProbeResult(False, "unreachable",
+                               f"health check failed: {type(e).__name__}")
+        if healthy:
+            return ProbeResult(True, None, "")
+        return ProbeResult(False, "unreachable", "health check failed")

@@ -10,12 +10,15 @@ changes.
 """
 
 import logging
+import time
 from typing import Optional
 
 import requests
 import urllib3
 
-from clients.base_client import BaseDeviceClient
+from clients.base_client import BaseDeviceClient, ProbeResult
+from clients.errors import DeviceError
+from clients.http_errors import AUTH_STATUSES, error_kind, probe_call
 
 # Suppress InsecureRequestWarning for self-signed certs
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -24,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 200
 MAX_GROUP_OBJECTS = 10000
+PUBLISH_TIMEOUT = 120  # seconds
+PUBLISH_POLL = 1  # seconds
 
 
 class CheckPointError(Exception):
@@ -77,6 +82,7 @@ class CheckPointClient(BaseDeviceClient):
         self.domain = domain
         self.base_url = f"https://{self.host}:{self.api_port}/web_api"
         self.sid: Optional[str] = None
+        self.session = requests.Session()
 
     # ------------------------------------------------------------------
     # Naming helpers
@@ -99,18 +105,16 @@ class CheckPointClient(BaseDeviceClient):
         Returns:
             Name string like ``SOC_192_168_1_1``.
         """
-        addr = ip
-        if "/" in addr:
-            parts = addr.split("/")
-            if parts[1] == "32":
-                addr = parts[0]
-            else:
-                addr = addr.replace("/", "_")
+        # An IPv6 /32 is a range; its name must not be that of the first host
+        addr = ip if ":" in ip else ip.removesuffix("/32")
+        addr = addr.replace("/", "_")
         return "SOC_" + addr.replace(".", "_").replace(":", "_")
 
     @staticmethod
     def _bare_ip(ip_str: str) -> str:
-        """Strip CIDR /32 suffix from an IP address.
+        """Strip the single-host suffix (/32, or /128 for IPv6) from an address.
+
+        A range keeps its prefix, so an IPv6 /32 is never taken for a host.
 
         Args:
             ip_str: IP address, optionally with CIDR notation.
@@ -118,15 +122,15 @@ class CheckPointClient(BaseDeviceClient):
         Returns:
             Bare IP address string.
         """
-        if ip_str.endswith("/32"):
-            return ip_str[:-3]
-        return ip_str
+        return ip_str.removesuffix("/128" if ":" in ip_str else "/32")
 
     # ------------------------------------------------------------------
     # Group splitting helpers
     # ------------------------------------------------------------------
 
-    def _group_name(self, index: int) -> str:
+    also_names = ()  # further groups to change (name change)
+
+    def _group_name(self, index: int, base: str = None) -> str:
         """Return the network group name for a given split index.
 
         Index 0 uses the base name; subsequent indices get a numeric
@@ -139,8 +143,8 @@ class CheckPointClient(BaseDeviceClient):
             Group name, e.g. ``SOC_BLOCKLIST`` or ``SOC_BLOCKLIST_2``.
         """
         if index == 0:
-            return self.object_group_name
-        return f"{self.object_group_name}_{index + 1}"
+            return base or self.object_group_name
+        return f"{base or self.object_group_name}_{index + 1}"
 
     # ------------------------------------------------------------------
     # API helpers
@@ -157,7 +161,8 @@ class CheckPointClient(BaseDeviceClient):
             Parsed JSON response dict.
 
         Raises:
-            CheckPointError: If the API call fails.
+            DeviceError: If the server cannot be reached or refuses the session.
+            CheckPointError: If the answer cannot be read.
         """
         url = f"{self.base_url}/{endpoint}"
         headers = {"Content-Type": "application/json"}
@@ -165,16 +170,27 @@ class CheckPointClient(BaseDeviceClient):
             headers["X-chkp-sid"] = self.sid
 
         try:
-            resp = requests.post(
+            resp = self.session.post(
                 url, json=payload, headers=headers,
                 verify=self.verify_tls, timeout=30,
             )
-            data = resp.json()
-            return data
         except requests.RequestException as e:
-            raise CheckPointError(
-                f"API call to {endpoint} failed: {e}"
+            raise DeviceError(
+                error_kind(e), f"API call to {endpoint} failed: {e}"
             ) from e
+        if resp.status_code in AUTH_STATUSES:
+            raise DeviceError(
+                "auth", f"API call to {endpoint} was refused: HTTP {resp.status_code}")
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise CheckPointError(
+                f"API call to {endpoint} failed: HTTP {resp.status_code}, not JSON"
+            ) from e
+        if not isinstance(data, dict):
+            raise CheckPointError(
+                f"API call to {endpoint} failed: HTTP {resp.status_code}, unexpected reply")
+        return data
 
     def _login(self) -> str:
         """Authenticate and obtain a session ID.
@@ -183,7 +199,8 @@ class CheckPointClient(BaseDeviceClient):
             Session ID string.
 
         Raises:
-            CheckPointError: If login fails.
+            DeviceError: If the server cannot be reached or the login is refused.
+            CheckPointError: If login fails for another reason.
         """
         payload: dict = {
             "user": self.username,
@@ -196,25 +213,38 @@ class CheckPointClient(BaseDeviceClient):
         sid = data.get("sid")
         if not sid:
             msg = data.get("message", "Unknown login error")
+            if data.get("code") == "err_login_failed":
+                raise DeviceError("auth", f"Login failed: {msg}")
             raise CheckPointError(f"Login failed: {msg}")
         self.sid = sid
         return sid
 
-    def _publish(self) -> dict:
-        """Publish (commit) the current session.
-
-        Returns:
-            API response dict.
+    def _publish(self) -> None:
+        """Publish (commit) the current session and wait for the task to succeed.
 
         Raises:
             CheckPointError: If publish fails.
+            DeviceError: ``timeout`` if the task does not finish.
         """
         data = self._api_call("publish", {})
-        if "task-id" not in data and "message" in data:
+        if "task-id" not in data:
             raise CheckPointError(
                 f"Publish failed: {data.get('message', 'Unknown error')}"
             )
-        return data
+        deadline = time.monotonic() + PUBLISH_TIMEOUT
+        while True:
+            reply = self._api_call("show-task", {"task-id": data["task-id"]})
+            tasks = reply.get("tasks")
+            status = tasks[0].get("status") if tasks else None
+            if status == "succeeded":
+                return
+            if status != "in progress":
+                raise CheckPointError(
+                    f"Publish failed: {status or reply.get('message', 'no task status')}")
+            if time.monotonic() >= deadline:
+                raise DeviceError(
+                    "timeout", f"Publish did not finish within {PUBLISH_TIMEOUT} s")
+            time.sleep(PUBLISH_POLL)
 
     def _discard(self) -> dict:
         """Discard (roll back) uncommitted changes in the current session.
@@ -224,7 +254,7 @@ class CheckPointClient(BaseDeviceClient):
         """
         try:
             return self._api_call("discard", {})
-        except CheckPointError:
+        except (CheckPointError, DeviceError):
             logger.warning("Discard call failed on %s", self.host)
             return {}
 
@@ -232,10 +262,18 @@ class CheckPointClient(BaseDeviceClient):
         """Log out and invalidate the session."""
         try:
             self._api_call("logout", {})
-        except CheckPointError:
+        except (CheckPointError, DeviceError):
             logger.warning("Logout call failed on %s", self.host)
         finally:
             self.sid = None
+
+    @staticmethod
+    def _already_exists(data: dict) -> bool:
+        """True if ``add-host`` refused because the name is taken."""
+        texts = [data.get("message", "")] + [
+            e.get("message", "") for e in data.get("errors", [])]
+        return any(phrase in text.lower() for text in texts
+                   for phrase in ("already exists", "more than one object named"))
 
     # ------------------------------------------------------------------
     # add_rules_bulk
@@ -249,14 +287,18 @@ class CheckPointClient(BaseDeviceClient):
         ``set-group``.  When objects exceed ``MAX_GROUP_OBJECTS``,
         splits across multiple groups with numeric suffixes.
 
-        Calls ``publish`` after each batch.  On publish failure, calls
-        ``discard`` to roll back and returns failed IPs with error.
+        Calls ``publish`` after each batch.  If ``set-group`` or the publish
+        fails, calls ``discard`` to roll back and returns the batch's IPs as
+        failed.  Hosts that already exist are added to the group too.
 
         Args:
             ip_addresses: List of IP addresses to block.
 
         Returns:
             Dict with ``success``, ``failed``, and ``skipped`` lists.
+
+        Raises:
+            DeviceError: If the server cannot be reached or refuses the session.
         """
         results: dict = {"success": [], "failed": [], "skipped": []}
         if not ip_addresses:
@@ -268,6 +310,7 @@ class CheckPointClient(BaseDeviceClient):
                 for i in range(0, len(ip_addresses), BATCH_SIZE):
                     batch = ip_addresses[i:i + BATCH_SIZE]
                     batch_success: list = []
+                    batch_existing: list = []
                     batch_names: list = []
 
                     for ip in batch:
@@ -284,8 +327,10 @@ class CheckPointClient(BaseDeviceClient):
                             if "uid" in data:
                                 batch_success.append(ip)
                                 batch_names.append(obj_name)
-                            elif "already exists" in data.get("message", "").lower():
-                                results["skipped"].append(ip)
+                            elif self._already_exists(data):
+                                # It may not be in the group yet
+                                batch_existing.append(ip)
+                                batch_names.append(obj_name)
                             else:
                                 msg = data.get("message", "Unknown error")
                                 results["failed"].append(
@@ -296,24 +341,34 @@ class CheckPointClient(BaseDeviceClient):
                                 {"ip": ip, "error": str(e)}
                             )
 
-                    # Add created hosts to group(s)
-                    if batch_names:
-                        current_total = len(results["success"]) + len(batch_success)
+                    if not batch_names:
+                        continue
+                    # Add the hosts to the group(s), then publish
+                    try:
+                        current_total = (len(results["success"])
+                                         + len(results["skipped"])
+                                         + len(batch_names))
                         self._add_to_groups(batch_names, current_total)
-
-                    # Publish after each batch
-                    if batch_success:
-                        try:
-                            self._publish()
-                            results["success"].extend(batch_success)
-                        except CheckPointError as pe:
-                            self._discard()
-                            for ip in batch_success:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(pe)}
-                                )
+                        self._publish()
+                        results["success"].extend(batch_success)
+                        results["skipped"].extend(batch_existing)
+                    except CheckPointError as pe:
+                        self._discard()
+                        for ip in batch_success + batch_existing:
+                            results["failed"].append(
+                                {"ip": ip, "error": str(pe)}
+                            )
+            except DeviceError as e:
+                if e.kind != "unreachable":
+                    self._discard()  # leave no unpublished changes behind
+                raise
             finally:
                 self._logout()
+        except DeviceError as e:
+            e.success = list(results["success"])
+            e.skipped = list(results["skipped"])
+            e.failed = list(results["failed"])
+            raise
         except CheckPointError as e:
             processed = (
                 set(results["success"])
@@ -342,6 +397,9 @@ class CheckPointClient(BaseDeviceClient):
             obj_names: List of host object names to add.
             current_total: Current total number of objects across all
                 groups (used for split index calculation).
+
+        Raises:
+            CheckPointError: If a group does not take the members.
         """
         # Group the names by which split group they belong to
         groups: dict = {}
@@ -352,10 +410,22 @@ class CheckPointClient(BaseDeviceClient):
             groups.setdefault(group_name, []).append(name)
 
         for group_name, members in groups.items():
-            self._api_call("set-group", {
-                "name": group_name,
-                "members": {"add": members},
-            })
+            index = 0 if group_name == self.object_group_name else int(
+                group_name.rsplit("_", 1)[1]) - 1
+            for base in (self.object_group_name, *self.also_names):
+                name = self._group_name(index, base)
+                data = self._api_call("set-group", {
+                    "name": name,
+                    "members": {"add": members},
+                })
+                if "uid" in data:
+                    continue
+                # An old name's group that is gone needs no update
+                if base in self.also_names and self._read_group(name) is None:
+                    continue
+                raise CheckPointError(
+                    f"Could not add to group {name}: "
+                    f"{data.get('message', 'no confirmation')}")
 
     # ------------------------------------------------------------------
     # remove_rules_bulk
@@ -366,7 +436,7 @@ class CheckPointClient(BaseDeviceClient):
 
         Removes host objects from the group via ``set-group``, then
         deletes them via ``delete-host``.  Calls ``publish`` after each
-        batch.  On publish failure, calls ``discard``.
+        batch.  If a group change or the publish fails, calls ``discard``.
 
         Missing objects are skipped gracefully.
 
@@ -375,6 +445,9 @@ class CheckPointClient(BaseDeviceClient):
 
         Returns:
             Dict with ``success``, ``failed``, and ``skipped`` lists.
+
+        Raises:
+            DeviceError: If the server cannot be reached or refuses the session.
         """
         results: dict = {"success": [], "failed": [], "skipped": []}
         if not ip_addresses:
@@ -386,15 +459,18 @@ class CheckPointClient(BaseDeviceClient):
                 for i in range(0, len(ip_addresses), BATCH_SIZE):
                     batch = ip_addresses[i:i + BATCH_SIZE]
                     batch_success: list = []
-                    batch_names: list = []
+                    batch_names = [(ip, self._host_object_name(ip))
+                                   for ip in batch]
 
-                    for ip in batch:
-                        obj_name = self._host_object_name(ip)
-                        batch_names.append((ip, obj_name))
-
-                    # Remove from all possible groups
-                    all_names = [n for _, n in batch_names]
-                    self._remove_from_groups(all_names)
+                    # A host cannot be deleted while a group holds it
+                    try:
+                        changed = self._remove_from_groups(
+                            [n for _, n in batch_names])
+                    except CheckPointError as e:
+                        self._discard()
+                        results["failed"].extend(
+                            {"ip": ip, "error": str(e)} for ip in batch)
+                        continue
 
                     # Delete host objects
                     for ip, obj_name in batch_names:
@@ -402,24 +478,23 @@ class CheckPointClient(BaseDeviceClient):
                             data = self._api_call("delete-host", {
                                 "name": obj_name,
                             })
-                            msg = data.get("message", "")
-                            if ("not found" in msg.lower()
-                                    or "do not exist" in msg.lower()):
-                                results["skipped"].append(ip)
-                            elif "code" in data and data.get("code") == "generic_err_object_not_found":
-                                results["skipped"].append(ip)
-                            else:
-                                batch_success.append(ip)
                         except CheckPointError as e:
-                            if "not found" in str(e).lower():
-                                results["skipped"].append(ip)
-                            else:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
-                                )
+                            results["failed"].append(
+                                {"ip": ip, "error": str(e)}
+                            )
+                            continue
+                        if data.get("code") == "generic_err_object_not_found":
+                            results["skipped"].append(ip)
+                        elif data.get("message") == "OK" and "code" not in data:
+                            batch_success.append(ip)
+                        else:
+                            results["failed"].append({
+                                "ip": ip,
+                                "error": data.get("message", "Delete not confirmed"),
+                            })
 
                     # Publish after each batch
-                    if batch_success:
+                    if changed or batch_success:
                         try:
                             self._publish()
                             results["success"].extend(batch_success)
@@ -429,8 +504,17 @@ class CheckPointClient(BaseDeviceClient):
                                 results["failed"].append(
                                     {"ip": ip, "error": str(pe)}
                                 )
+            except DeviceError as e:
+                if e.kind != "unreachable":
+                    self._discard()  # leave no unpublished changes behind
+                raise
             finally:
                 self._logout()
+        except DeviceError as e:
+            e.success = list(results["success"])
+            e.skipped = list(results["skipped"])
+            e.failed = list(results["failed"])
+            raise
         except CheckPointError as e:
             processed = (
                 set(results["success"])
@@ -449,48 +533,148 @@ class CheckPointClient(BaseDeviceClient):
         )
         return results
 
-    def _remove_from_groups(self, obj_names: list) -> None:
+    def _read_group(self, name: str) -> Optional[dict]:
+        """Return the group, or None if it does not exist.
+
+        Raises:
+            CheckPointError: If the group cannot be read.
+        """
+        data = self._api_call("show-group", {"name": name})
+        if data.get("code") == "generic_err_object_not_found":
+            return None
+        if "uid" not in data:
+            raise CheckPointError(
+                f"Could not read group {name}: {data.get('message', 'no answer')}")
+        return data
+
+    def _remove_from_groups(self, obj_names: list) -> bool:
         """Remove host object names from all managed network groups.
 
-        Tries the base group and numbered suffixes.  Errors are
-        silently ignored since the object may not be in every group.
+        Tries the base group and numbered suffixes.  A group may refuse the
+        whole list because some names are not members, so after a refusal the
+        group is read and only the members it holds are removed.
 
         Args:
             obj_names: List of host object names to remove.
+
+        Returns:
+            True if a group was changed.
+
+        Raises:
+            CheckPointError: If a group cannot be read or keeps a member.
         """
-        for idx in range(10):
-            group_name = self._group_name(idx)
-            try:
-                self._api_call("set-group", {
-                    "name": group_name,
+        changed = False
+        for base in (self.object_group_name, *self.also_names):
+            for idx in range(10):
+                name = self._group_name(idx, base)
+                data = self._api_call("set-group", {
+                    "name": name,
                     "members": {"remove": obj_names},
                 })
-            except CheckPointError:
-                # Group may not exist — that's fine
-                break
+                if "uid" in data:
+                    changed = True
+                    continue
+                group = self._read_group(name)
+                if group is None:
+                    if idx:
+                        break  # no further split groups
+                    continue
+                if "members" not in group:
+                    raise CheckPointError(f"Could not read the members of {name}")
+                members = {m.get("name") for m in group["members"]}
+                present = [n for n in obj_names if n in members]
+                if not present:
+                    continue
+                data = self._api_call("set-group", {
+                    "name": name,
+                    "members": {"remove": present},
+                })
+                if "uid" not in data:
+                    raise CheckPointError(
+                        f"Could not remove from group {name}: "
+                        f"{data.get('message', 'no confirmation')}")
+                changed = True
+        return changed
 
     # ------------------------------------------------------------------
     # check_health
     # ------------------------------------------------------------------
 
-    def check_health(self) -> bool:
-        """Verify connectivity to the Check Point Management API.
-
-        Attempts to log in and immediately logs out.
-
-        Returns:
-            True if login succeeds, False otherwise.
-        """
-        try:
+    def probe(self) -> ProbeResult:
+        """Log in and out, and say why that failed, if it did."""
+        def check():
+            self.sid = None
             self._login()
             self._logout()
-            return True
-        except Exception:
-            return False
+
+        return probe_call(check, f"Health check failed on {self.host}")
+
+    def check_health(self) -> bool:
+        """Return True if the Management API is reachable and accepts the login."""
+        return self.probe().kind is None
 
     # ------------------------------------------------------------------
     # cleanup
     # ------------------------------------------------------------------
+
+    def object_exists(self) -> bool:
+        """True if the network group exists."""
+        self._login()
+        try:
+            data = self._api_call("show-group", {"name": self.object_group_name})
+        finally:
+            self._logout()
+        if "uid" in data:
+            return True
+        if data.get("code") == "generic_err_object_not_found":
+            return False
+        raise CheckPointError(data.get("message", "Could not read the group"))
+
+    def build_object(self, ip_addresses: list) -> dict:
+        """Create the group (and its splits) holding the hosts of *ip_addresses*.
+
+        ``add_rules_bulk`` does not create groups or add hosts that already exist.
+        """
+        self._login()
+        try:
+            names = []
+            for ip in ip_addresses:
+                name = self._host_object_name(ip)
+                data = self._api_call(
+                    "add-host", {"name": name, "ip-address": self._bare_ip(ip)})
+                if "uid" not in data and not self._already_exists(data):
+                    raise CheckPointError(data.get("message", "Could not create a host"))
+                names.append(name)
+            for index, start in enumerate(range(0, len(names), MAX_GROUP_OBJECTS)):
+                data = self._api_call("add-group", {
+                    "name": self._group_name(index),
+                    "members": names[start:start + MAX_GROUP_OBJECTS],
+                })
+                if "uid" not in data:
+                    raise CheckPointError(data.get("message", "Could not create the group"))
+            self._publish()
+        except Exception:
+            self._discard()
+            raise
+        finally:
+            self._logout()
+        return {"success": list(ip_addresses), "failed": []}
+
+    def remove_object(self) -> None:
+        """Delete the group and its splits; host objects stay."""
+        self._login()
+        try:
+            for idx in range(10):
+                data = self._api_call("delete-group", {"name": self._group_name(idx)})
+                code = data.get("code")
+                if code == "generic_err_object_not_found":
+                    continue
+                if code:
+                    self._discard()
+                    raise CheckPointError(data.get("message", "Could not delete the group"))
+            self._publish()
+        finally:
+            self._logout()
 
     def cleanup(self) -> bool:
         """Remove all SOC-managed host objects and network groups.
@@ -504,65 +688,58 @@ class CheckPointClient(BaseDeviceClient):
         try:
             self._login()
             try:
+                # Read first, so that a failed read changes nothing
+                hosts = self._soc_hosts()
+
                 # Delete managed network groups (base + numbered)
                 for idx in range(10):
-                    group_name = self._group_name(idx)
-                    try:
-                        data = self._api_call("delete-group", {
-                            "name": group_name,
-                        })
-                    except CheckPointError:
-                        if idx > 0:
-                            break  # No more numbered groups
-
-                # Find and delete all SOC_ host objects
-                self._delete_soc_hosts()
+                    self._delete("delete-group", self._group_name(idx))
+                for name in hosts:
+                    self._delete("delete-host", name)
 
                 # Publish cleanup
                 self._publish()
 
                 logger.info("Cleaned up SOC entries on %s", self.host)
                 return True
+            except Exception:
+                self._discard()
+                raise
             finally:
                 self._logout()
         except Exception as e:
             logger.error("Failed to cleanup on %s: %s", self.host, e)
             return False
 
-    def _delete_soc_hosts(self) -> None:
-        """Delete all host objects with the SOC_ prefix.
+    def _delete(self, endpoint: str, name: str) -> None:
+        """Delete one object; one that does not exist is done.
 
-        Uses ``show-hosts`` to list objects and deletes those matching
-        the ``SOC_`` naming convention.
+        Raises:
+            CheckPointError: If the server does not confirm the deletion.
         """
-        offset = 0
-        limit = 500
+        data = self._api_call(endpoint, {"name": name})
+        if data.get("code") == "generic_err_object_not_found":
+            return
+        if data.get("message") != "OK" or "code" in data:
+            raise CheckPointError(
+                f"Could not delete {name}: {data.get('message', 'no confirmation')}")
+
+    def _soc_hosts(self) -> list:
+        """Names of all host objects with the SOC_ prefix.
+
+        Raises:
+            CheckPointError: If a page of the listing cannot be read.
+        """
+        names, offset, limit = [], 0, 500
         while True:
-            try:
-                data = self._api_call("show-hosts", {
-                    "limit": limit,
-                    "offset": offset,
-                    "details-level": "standard",
-                })
-                objects = data.get("objects", [])
-                if not objects:
-                    break
-
-                for obj in objects:
-                    name = obj.get("name", "")
-                    if name.startswith("SOC_"):
-                        try:
-                            self._api_call("delete-host", {
-                                "name": name,
-                            })
-                        except CheckPointError:
-                            logger.warning(
-                                "Failed to delete host %s on %s",
-                                name, self.host,
-                            )
-
-                if len(objects) < limit:
-                    break
-                offset += limit
-            except CheckPointError:
-                break
+            data = self._api_call("show-hosts", {
+                "limit": limit, "offset": offset, "details-level": "standard"})
+            objects = data.get("objects")
+            if not isinstance(objects, list):
+                raise CheckPointError(
+                    f"Could not list hosts: {data.get('message', 'no answer')}")
+            names.extend(o["name"] for o in objects
+                         if o.get("name", "").startswith("SOC_"))
+            if len(objects) < limit:
+                return names
+            offset += limit

@@ -14,6 +14,10 @@ from typing import Optional
 import requests
 import urllib3
 
+from clients.base_client import ProbeResult
+from clients.errors import DeviceError
+from clients.http_errors import http_error, probe_call
+
 # Suppress InsecureRequestWarning for self-signed certs
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -130,8 +134,10 @@ class UniFiClient:
                 json={"username": self.username, "password": self.password},
                 timeout=30,
             )
-            if resp.status_code == 401:
-                raise UniFiError(
+            if resp.status_code in (401, 403):
+                self.session = None
+                raise DeviceError(
+                    "auth",
                     f"Login failed for {self.host}: invalid credentials"
                 )
             resp.raise_for_status()
@@ -149,6 +155,7 @@ class UniFiClient:
             return self.session
 
         except requests.RequestException as e:
+            self.session = None  # do not reuse a session that never logged in
             raise UniFiError(
                 f"Failed to connect to UniFi controller at {self.host}: {e}"
             ) from e
@@ -164,6 +171,27 @@ class UniFiClient:
         if self._csrf_token:
             headers["X-Csrf-Token"] = self._csrf_token
         return headers
+
+    def _reply_data(self, resp) -> list:
+        """The ``data`` list of a reply that reports success.
+
+        Raises:
+            UniFiError: If the reply does not say the call worked.
+            requests.HTTPError: On a 4xx or 5xx reply.
+        """
+        resp.raise_for_status()
+        try:
+            body = resp.json()
+        except ValueError as e:
+            raise UniFiError(f"Unreadable reply from {self.host}") from e
+        meta = body.get("meta") if isinstance(body, dict) else None
+        data = body.get("data") if isinstance(body, dict) else None
+        if (not isinstance(meta, dict) or meta.get("rc") != "ok"
+                or not isinstance(data, list)):
+            reason = meta.get("msg") if isinstance(meta, dict) else None
+            raise UniFiError(
+                f"{self.host} did not confirm the request: {reason or 'unexpected reply'}")
+        return data
 
     # -----------------------------------------------------------------
     # Network List (firewall group) helpers
@@ -205,11 +233,14 @@ class UniFiClient:
             resp = self.session.get(
                 self._firewallgroup_url(), timeout=30,
             )
-            resp.raise_for_status()
-            data = resp.json()
-            groups = data.get("data", [])
-            for group in groups:
-                if group.get("name") == target:
+            for group in self._reply_data(resp):
+                if not isinstance(group, dict) or "name" not in group:
+                    raise UniFiError(f"Unreadable firewall group on {self.host}")
+                if group["name"] == target:
+                    if ("_id" not in group
+                            or not isinstance(group.get("group_members"), list)):
+                        raise UniFiError(
+                            f"Could not read the members of {target} on {self.host}")
                     return group
             return None
         except requests.RequestException as e:
@@ -248,9 +279,8 @@ class UniFiClient:
                 headers=self._write_headers(),
                 timeout=30,
             )
-            resp.raise_for_status()
-            data = resp.json()
-            created = data.get("data", [{}])[0]
+            data = self._reply_data(resp)
+            created = data[0] if data else {}
             logger.info(
                 "Created Network List '%s' (%s) on %s with %d IPs",
                 target, group_type, self.host, len(ip_addresses),
@@ -293,10 +323,8 @@ class UniFiClient:
                 headers=self._write_headers(),
                 timeout=30,
             )
-            resp.raise_for_status()
-            data = resp.json()
-            updated = data.get("data", [{}])[0]
-            return updated
+            data = self._reply_data(resp)
+            return data[0] if data else {}
         except requests.RequestException as e:
             raise UniFiError(
                 f"Failed to update Network List on {self.host}: {e}"
@@ -321,7 +349,7 @@ class UniFiClient:
                 headers=self._write_headers(),
                 timeout=30,
             )
-            resp.raise_for_status()
+            self._reply_data(resp)
             logger.info(
                 "Deleted Network List '%s' from %s",
                 self.network_list_name, self.host,
@@ -387,6 +415,9 @@ class UniFiClient:
 
         Returns:
             Dict with ``success`` and ``failed`` lists.
+
+        Raises:
+            DeviceError: If a call to the controller fails.
         """
         results: dict = {"success": [], "failed": []}
         if not ip_addresses:
@@ -403,6 +434,8 @@ class UniFiClient:
             if v4:
                 self._upsert_group(
                     v4, self.network_list_name, "address-group")
+                results["success"] = [
+                    ip for ip in ip_addresses if not self._is_ipv6(ip)]
             if v6:
                 self._upsert_group(
                     v6, f"{self.network_list_name}_V6",
@@ -411,10 +444,8 @@ class UniFiClient:
             results["success"] = list(ip_addresses)
 
         except Exception as e:
-            processed = set(results["success"])
-            for ip in ip_addresses:
-                if ip not in processed:
-                    results["failed"].append({"ip": ip, "error": str(e)})
+            raise http_error(
+                e, f"Network List add failed on {self.host}", results) from e
 
         added = len(results["success"])
         failed = len(results["failed"])
@@ -432,6 +463,9 @@ class UniFiClient:
 
         Returns:
             Dict with ``success`` and ``failed`` lists.
+
+        Raises:
+            DeviceError: If a call to the controller fails.
         """
         results: dict = {"success": [], "failed": []}
         if not ip_addresses:
@@ -448,6 +482,8 @@ class UniFiClient:
             if v4:
                 self._shrink_group(
                     v4, self.network_list_name, "address-group")
+                results["success"] = [
+                    ip for ip in ip_addresses if not self._is_ipv6(ip)]
             if v6:
                 self._shrink_group(
                     v6, f"{self.network_list_name}_V6",
@@ -456,10 +492,8 @@ class UniFiClient:
             results["success"] = list(ip_addresses)
 
         except Exception as e:
-            processed = set(results["success"])
-            for ip in ip_addresses:
-                if ip not in processed:
-                    results["failed"].append({"ip": ip, "error": str(e)})
+            raise http_error(
+                e, f"Network List remove failed on {self.host}", results) from e
 
         removed = len(results["success"])
         failed = len(results["failed"])
@@ -469,26 +503,27 @@ class UniFiClient:
         )
         return results
 
-    def check_health(self) -> bool:
-        """Verify API connectivity to the UniFi controller.
-
-        Attempts to log in and fetch the firewall groups endpoint.
-
-        Returns:
-            True if the API is reachable and authentication succeeds,
-            False otherwise.
-        """
-        try:
+    def probe(self) -> ProbeResult:
+        """Log in, read the firewall groups and say why that failed, if it did."""
+        def check():
             # Force a fresh login to verify credentials
             self.session = None
             self._login()
-            resp = self.session.get(
-                self._firewallgroup_url(), timeout=30,
-            )
-            resp.raise_for_status()
-            return True
-        except Exception:
-            return False
+            self.session.get(self._firewallgroup_url(), timeout=30).raise_for_status()
+
+        return probe_call(check, f"Health check failed on {self.host}")
+
+    def check_health(self) -> bool:
+        """Return True if the controller is reachable and accepts the login."""
+        return self.probe().kind is None
+
+    def object_exists(self) -> bool:
+        """True if either network list of this name exists."""
+        return any(self._get_network_list(name) is not None
+                   for name in (self.network_list_name, f"{self.network_list_name}_V6"))
+
+    def remove_object(self) -> None:
+        self.cleanup()
 
     def cleanup(self) -> bool:
         """Remove the SOC-managed Network Lists from the controller.

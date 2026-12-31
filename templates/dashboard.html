@@ -50,9 +50,6 @@
         font-size: 0.75rem;
         opacity: 0.5;
     }
-    .filter-btn.active { opacity: 1; }
-    .filter-btn:not(.active) { opacity: 0.5; }
-
     /* Batch delete bar */
     .batch-bar {
         position: fixed;
@@ -71,36 +68,19 @@
     .batch-bar.show { display: flex; }
     .batch-bar .batch-count { color: #e2e8f0; font-weight: 600; }
 
-    /* Pagination */
-    .pagination-controls {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 0.25rem;
-        padding: 1rem 0;
-        flex-wrap: wrap;
-    }
-    .pagination-controls .page-info {
-        font-size: 0.85rem;
-        opacity: 0.6;
-        margin: 0 0.75rem;
-    }
-    .pagination-controls .btn { min-width: 2.25rem; }
-
-    /* Checkbox styling */
-    .row-checkbox { width: 1.1rem; height: 1.1rem; cursor: pointer; }
-    #select-all-cb { width: 1.1rem; height: 1.1rem; cursor: pointer; }
 </style>
 {% endblock %}
 
 {% block content %}
+<h1 class="page-title">Dashboard</h1>
+<div id="request-summary" class="alert alert-info d-none" role="status"></div>
 <!-- Summary Cards -->
 <div class="row g-3 mb-4">
     <div class="col-6 col-lg-3">
         <div class="card stat-card card-blocked text-white">
             <div class="card-body py-3">
                 <div class="text-white-50 small fw-semibold mb-1">Blocked IPs</div>
-                <p class="display-6 mb-0" id="stat-blocked">{{ total_blocked }}</p>
+                <p class="display-6 mb-0" id="stat-blocked">{{ data.total_blocked if data else 0 }}</p>
             </div>
             <i class="bi bi-slash-circle stat-icon"></i>
         </div>
@@ -110,7 +90,7 @@
         <div class="card stat-card card-devices text-white">
             <div class="card-body py-3">
                 <div class="text-white-50 small fw-semibold mb-1">Total Devices</div>
-                <p class="display-6 mb-0" id="stat-devices">{{ total_devices }}</p>
+                <p class="display-6 mb-0" id="stat-devices">{{ data.total_devices if data else 0 }}</p>
             </div>
             <i class="bi bi-hdd-network stat-icon"></i>
         </div>
@@ -120,7 +100,7 @@
         <div class="card stat-card card-online text-white">
             <div class="card-body py-3">
                 <div class="text-white-50 small fw-semibold mb-1">Online</div>
-                <p class="display-6 mb-0" id="stat-online">{{ online_count }}</p>
+                <p class="display-6 mb-0" id="stat-online">{{ data.online_count if data else 0 }}</p>
             </div>
             <i class="bi bi-check-circle stat-icon"></i>
         </div>
@@ -129,7 +109,7 @@
         <div class="card stat-card card-offline text-white">
             <div class="card-body py-3">
                 <div class="text-white-50 small fw-semibold mb-1">Offline</div>
-                <p class="display-6 mb-0" id="stat-offline">{{ offline_count }}</p>
+                <p class="display-6 mb-0" id="stat-offline">{{ data.offline_count if data else 0 }}</p>
             </div>
             <i class="bi bi-x-circle stat-icon"></i>
         </div>
@@ -142,7 +122,7 @@
         <div class="card stat-card card-pending text-white">
             <div class="card-body py-3">
                 <div class="text-white-50 small fw-semibold mb-1">Pending</div>
-                <p class="display-6 mb-0" id="sum-pending">0</p>
+                <p class="display-6 mb-0" id="sum-pending">{{ data.operations.pending if data else 0 }}</p>
             </div>
             <i class="bi bi-clock stat-icon"></i>
         </div>
@@ -151,7 +131,7 @@
         <div class="card stat-card card-in-progress text-white">
             <div class="card-body py-3">
                 <div class="text-white-50 small fw-semibold mb-1">In Progress</div>
-                <p class="display-6 mb-0" id="sum-in_progress">0</p>
+                <p class="display-6 mb-0" id="sum-in_progress">{{ data.operations.in_progress if data else 0 }}</p>
             </div>
             <i class="bi bi-arrow-repeat stat-icon"></i>
         </div>
@@ -160,7 +140,7 @@
         <div class="card stat-card card-complete text-white">
             <div class="card-body py-3">
                 <div class="text-white-50 small fw-semibold mb-1">Operations Complete</div>
-                <p class="display-6 mb-0" id="sum-completed">0</p>
+                <p class="display-6 mb-0" id="sum-completed">{{ data.operations.completed if data else 0 }}</p>
             </div>
             <i class="bi bi-check-circle stat-icon"></i>
         </div>
@@ -169,7 +149,7 @@
         <div class="card stat-card card-failed text-white">
             <div class="card-body py-3">
                 <div class="text-white-50 small fw-semibold mb-1">Failed</div>
-                <p class="display-6 mb-0" id="sum-failed">0</p>
+                <p class="display-6 mb-0" id="sum-failed">{{ data.operations.failed if data else 0 }}</p>
             </div>
             <i class="bi bi-exclamation-triangle stat-icon"></i>
         </div>
@@ -258,59 +238,14 @@
     </div>
 </div>
 
-<!-- Push Status Filters -->
-<div class="row mb-3">
-    <div class="col-12">
-        <div class="d-flex flex-wrap gap-2">
-            <button class="btn btn-sm btn-outline-light push-filter-btn active" data-push-status="">All</button>
-            <button class="btn btn-sm btn-outline-warning push-filter-btn" data-push-status="pending">Pending</button>
-            <button class="btn btn-sm btn-outline-info push-filter-btn" data-push-status="in_progress">In Progress</button>
-            <button class="btn btn-sm btn-outline-danger push-filter-btn" data-push-status="failed">Failed</button>
-        </div>
-    </div>
-</div>
-
 <!-- Blocklist Table -->
 <div class="row mb-4">
     <div class="col-12">
         <div class="card blocklist-card">
-            <div class="card-header d-flex justify-content-between align-items-center py-3">
+            <div class="card-header py-3">
                 <h5 class="mb-0 fw-semibold"><i class="bi bi-list-ul me-2"></i>Blocklist</h5>
-                <input type="text" id="blocklist-search" class="form-control form-control-sm" style="max-width:250px" placeholder="Search blocklist...">
             </div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                <table class="table table-hover mb-0" id="blocklist-table">
-                    <thead>
-                        <tr>
-                            <th style="width:2.5rem"><input type="checkbox" id="select-all-cb" title="Select all on this page"></th>
-                            <th class="sortable" data-col="ip">IP Address / CIDR</th>
-                            <th class="sortable" data-col="added_by">Added By</th>
-                            <th class="sortable" data-col="added_at">Timestamp</th>
-                            <th class="sortable" data-col="note">Note</th>
-                            <th>Push Status</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody id="blocklist-tbody">
-                    </tbody>
-                </table>
-                </div>
-                <!-- Pagination -->
-                <div class="d-flex align-items-center justify-content-between flex-wrap px-3 py-2">
-                    <div class="d-flex align-items-center gap-2">
-                        <label for="page-size-select" class="small text-muted mb-0">Show</label>
-                        <select id="page-size-select" class="form-select form-select-sm" style="width:auto">
-                            <option value="25" selected>25</option>
-                            <option value="50">50</option>
-                            <option value="100">100</option>
-                            <option value="500">500</option>
-                        </select>
-                        <span class="small text-muted mb-0">per page</span>
-                    </div>
-                    <div id="pagination-controls" class="pagination-controls mb-0 py-0"></div>
-                </div>
-            </div>
+            <div class="card-body p-3" id="blocklist-list"></div>
         </div>
     </div>
 </div>
@@ -334,6 +269,19 @@
 {% include '_dashboard_alerts.html' %}
 </div>
 
+<!-- Drill-down of one push status count -->
+<div class="modal fade" id="drill-modal" tabindex="-1" aria-labelledby="drill-title" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="drill-title"></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body" id="drill-list"></div>
+        </div>
+    </div>
+</div>
+
 <!-- Device Status Panel -->
 <div class="row mb-4">
     <div class="col-12">
@@ -345,68 +293,6 @@
                 </a>
             </div>
             <div class="card-body" id="device-panel">
-                {% if devices %}
-                <div class="row g-3">
-                    {% for device in devices %}
-                    <div class="col-md-4 col-lg-3">
-                        <div class="card device-card h-100">
-                            <div class="card-body text-center py-4">
-                                <div class="mb-2" style="font-size:2rem">
-                                    {% if device.device_type == 'pfsense' %}
-                                    <i class="bi bi-fire text-warning"></i>
-                                    {% elif device.device_type == 'linux' %}
-                                    <i class="bi bi-terminal text-info"></i>
-                                    {% elif device.device_type == 'cisco_ios' %}
-                                    <i class="bi bi-hdd-network text-primary"></i>
-                                    {% elif device.device_type == 'cisco_asa' %}
-                                    <i class="bi bi-shield-lock text-danger"></i>
-                                    {% elif device.device_type == 'fortinet' %}
-                                    <i class="bi bi-shield-check text-success"></i>
-                                    {% elif device.device_type == 'palo_alto' %}
-                                    <i class="bi bi-shield-fill text-info"></i>
-                                    {% elif device.device_type == 'unifi' %}
-                                    <i class="bi bi-wifi text-secondary"></i>
-                                    {% else %}
-                                    <i class="bi bi-hdd text-muted"></i>
-                                    {% endif %}
-                                </div>
-                                <h6 class="card-title fw-semibold mb-1">{{ device.friendly_name or device.hostname }}</h6>
-                                {% if device.friendly_name %}
-                                <p class="card-text mb-1"><small class="text-body-secondary"><code>{{ device.hostname }}</code></small></p>
-                                {% endif %}
-                                <p class="card-text mb-2">
-                                    {% set device_type_labels = {
-                                        'pfsense': 'pfSense',
-                                        'linux': 'Linux',
-                                        'cisco_ios': 'Cisco IOS',
-                                        'cisco_asa': 'Cisco ASA',
-                                        'fortinet': 'Fortinet',
-                                        'palo_alto': 'Palo Alto',
-                                        'unifi': 'UniFi'
-                                    } %}
-                                    <small class="text-body-secondary">{{ device_type_labels.get(device.device_type, device.device_type | capitalize) }}</small>
-                                    <br><small class="text-body-secondary opacity-75">{{ device.block_method | replace('_', ' ') | capitalize }}</small>
-                                </p>
-                                <span class="badge rounded-pill {% if device.status == 'online' %}bg-success{% elif device.status == 'offline' %}bg-danger{% else %}bg-secondary{% endif %}">
-                                    <i class="bi {% if device.status == 'online' %}bi-circle-fill{% elif device.status == 'offline' %}bi-circle{% else %}bi-question-circle{% endif %} me-1" style="font-size:0.5rem;vertical-align:middle"></i>
-                                    {{ device.status | capitalize }}
-                                </span>
-                                {% if device.total_blocked is defined and device.total_blocked > 0 %}
-                                <div class="mt-2">
-                                    <small class="text-body-secondary">{{ device.synced_count }}/{{ device.total_blocked }} rules synced</small>
-                                </div>
-                                {% endif %}
-                            </div>
-                        </div>
-                    </div>
-                    {% endfor %}
-                </div>
-                {% else %}
-                <div class="text-center py-4">
-                    <i class="bi bi-hdd-network d-block mb-2" style="font-size:2rem;opacity:0.3"></i>
-                    <p class="text-muted mb-0">No devices registered. <a href="{{ url_for('devices.devices_page') }}">Add devices on the Devices page</a>.</p>
-                </div>
-                {% endif %}
             </div>
         </div>
     </div>
@@ -417,419 +303,316 @@
 <script>
 (function() {
     var POLL_INTERVAL = 5000;
-    var PAGE_SIZE = 25;
-    var PAGE_SIZE_OPTIONS = [25, 50, 100, 500];
+    var firstPage = {{ data | tojson }};
 
-    // --- State ---
-    var allData = [];          // Full blocklist from server
-    var filteredData = [];     // After search + push filter
-    var currentPage = 1;
-    var searchTerm = '';
-    var currentPushFilter = '';
-    var sortCol = '';
-    var sortAsc = true;
-    var selectedIPs = new Set();
-
-    // --- DOM refs ---
-    var tbody = document.getElementById('blocklist-tbody');
-    var searchInput = document.getElementById('blocklist-search');
-    var selectAllCb = document.getElementById('select-all-cb');
+    var selected = [];
+    var confirming = null;  // IP whose removal awaits Yes/No; kept across polls
+    var listBox = document.getElementById('blocklist-list');
     var batchBar = document.getElementById('batch-bar');
     var batchCountNum = document.getElementById('batch-count-num');
-    var paginationDiv = document.getElementById('pagination-controls');
 
-    // Page size selector
-    var pageSizeSelect = document.getElementById('page-size-select');
-    pageSizeSelect.addEventListener('change', function() {
-        PAGE_SIZE = parseInt(this.value);
-        currentPage = 1;
-        applyFilters();
-    });
-
-    // --- Initial data from server-rendered page ---
-    var initialData = [
-        {% for entry in blocklist %}
-        {
-            ip_address: {{ entry.ip_address | tojson }},
-            added_by: {{ entry.added_by | tojson }},
-            added_at: {{ entry.added_at | tojson }},
-            note: {{ (entry.note or '') | tojson }},
-            push_statuses: [
-                {% for ps in entry.push_statuses %}
-                {
-                    hostname: {{ ps.hostname | tojson }},
-                    friendly_name: {{ (ps.friendly_name or '') | tojson }},
-                    device_type: {{ (ps.device_type or '') | tojson }},
-                    status: {{ ps.status | tojson }},
-                    error_message: {{ (ps.error_message or '') | tojson }}
-                }{% if not loop.last %},{% endif %}
-                {% endfor %}
-            ],
-            feed_sources: {{ entry.feed_sources | tojson }}
-        }{% if not loop.last %},{% endif %}
-        {% endfor %}
-    ];
-    allData = initialData;
-
-    // =====================
-    // FILTERING & SORTING
-    // =====================
-    function applyFilters() {
-        var term = searchTerm.toLowerCase();
-        filteredData = allData.filter(function(entry) {
-            // Search filter
-            if (term) {
-                var haystack = (entry.ip_address + ' ' + entry.added_by + ' ' + entry.added_at + ' ' + entry.note).toLowerCase();
-                if (haystack.indexOf(term) === -1) return false;
-            }
-            // Push status filter
-            if (currentPushFilter) {
-                var match = false;
-                (entry.push_statuses || []).forEach(function(ps) {
-                    if (ps.status === currentPushFilter) match = true;
-                });
-                if (!match) return false;
-            }
-            return true;
-        });
-
-        // Sort
-        if (sortCol) {
-            filteredData.sort(function(a, b) {
-                var aVal = (a[sortCol] || '').toString().toLowerCase();
-                var bVal = (b[sortCol] || '').toString().toLowerCase();
-                var cmp = aVal.localeCompare(bVal);
-                return sortAsc ? cmp : -cmp;
-            });
-        }
-
-        // Clamp page
-        var totalPages = Math.max(1, Math.ceil(filteredData.length / PAGE_SIZE));
-        if (currentPage > totalPages) currentPage = totalPages;
-
-        renderTable();
-        renderPagination();
-        updateBatchBar();
-        updateSelectAllState();
+    function node(tag, className, content) {
+        var element = document.createElement(tag);
+        element.className = className || '';
+        if (content !== undefined) element.textContent = content;
+        return element;
     }
-
-    // =====================
-    // TABLE RENDERING
-    // =====================
-    function renderTable() {
-        if (filteredData.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-4">' +
-                '<i class="bi bi-shield-check d-block mb-2" style="font-size:2rem;opacity:0.3"></i>' +
-                'No blocked IPs</td></tr>';
-            return;
-        }
-
-        var start = (currentPage - 1) * PAGE_SIZE;
-        var end = Math.min(start + PAGE_SIZE, filteredData.length);
-        var pageData = filteredData.slice(start, end);
-
-        var html = '';
-        pageData.forEach(function(entry) {
-            var checked = selectedIPs.has(entry.ip_address) ? ' checked' : '';
-            var psHtml = '';
-            if (entry.push_statuses && entry.push_statuses.length > 0) {
-                entry.push_statuses.forEach(function(ps) {
-                    var cls = ps.status === 'success' ? 'bg-success'
-                        : ps.status === 'failed' ? 'bg-danger'
-                        : ps.status === 'in_progress' ? 'bg-info text-dark'
-                        : ps.status === 'pending' ? 'bg-warning text-dark'
-                        : 'bg-secondary';
-                    var label = ps.friendly_name || ps.hostname;
-                    var titleAttr = (ps.status === 'failed' && ps.error_message)
-                        ? ps.error_message
-                        : ps.hostname + ' (' + ps.device_type + ')';
-                    psHtml += '<span class="badge ' + cls + '" title="' + escHtml(titleAttr) + '">' +
-                        escHtml(label) + ': ' + ps.status + '</span> ';
-                });
-            } else {
-                psHtml = '<span class="text-muted">No devices</span>';
-            }
-
-            var feedHtml = '';
-            if (entry.feed_sources && entry.feed_sources.length > 0) {
-                entry.feed_sources.forEach(function(fn) {
-                    feedHtml += ' <span class="badge bg-info text-dark ms-1" title="Feed: ' + escHtml(fn) + '">' + escHtml(fn) + '</span>';
-                });
-            }
-
-            var addedByExtra = '';
-            if (entry.added_by && entry.added_by.indexOf('dns:') === 0) {
-                var domain = entry.added_by.substring(4);
-                addedByExtra = ' <span class="badge bg-info bg-opacity-25 text-info ms-1" title="DNS Block: ' + escHtml(domain) + '"><i class="bi bi-globe2 me-1"></i>' + escHtml(domain) + '</span>';
-            }
-            if (entry.added_by && entry.added_by.indexOf('honeypot:') === 0) {
-                addedByExtra = ' <span class="badge bg-warning bg-opacity-25 text-warning ms-1">OpenCanary</span>';
-            }
-
-            html += '<tr data-ip="' + escHtml(entry.ip_address) + '">' +
-                '<td><input type="checkbox" class="row-checkbox" value="' + escHtml(entry.ip_address) + '"' + checked + '></td>' +
-                '<td><code>' + escHtml(entry.ip_address) + '</code>' + feedHtml + '</td>' +
-                '<td>' + escHtml(entry.added_by) + addedByExtra + '</td>' +
-                '<td>' + escHtml(entry.added_at) + '</td>' +
-                '<td>' + escHtml(entry.note || '—') + '</td>' +
-                '<td>' + psHtml + '</td>' +
-                '<td><div class="d-flex align-items-center gap-1">' +
-                '<button class="btn btn-sm btn-outline-danger remove-ip-btn" data-ip="' + escHtml(entry.ip_address) + '">' +
-                '<i class="bi bi-trash me-1"></i>Remove</button>' +
-                '<span class="remove-confirm d-none" data-ip="' + escHtml(entry.ip_address) + '">' +
-                '<span class="text-warning small me-1">Remove?</span>' +
-                '<button class="btn btn-sm btn-danger remove-yes-btn" data-ip="' + escHtml(entry.ip_address) + '">Yes</button>' +
-                '<button class="btn btn-sm btn-secondary remove-no-btn ms-1">No</button>' +
-                '</span></div></td></tr>';
-        });
-        tbody.innerHTML = html;
-        bindRemoveButtons();
-        bindRowCheckboxes();
-    }
-
-    function escHtml(str) {
-        if (!str) return '';
-        return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-    }
-
-    // =====================
-    // PAGINATION
-    // =====================
-    function renderPagination() {
-        var total = filteredData.length;
-        var totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-
-        if (totalPages <= 1) {
-            paginationDiv.innerHTML = total > 0
-                ? '<span class="page-info">' + total + ' IP' + (total !== 1 ? 's' : '') + '</span>'
-                : '';
-            return;
-        }
-
-        var start = (currentPage - 1) * PAGE_SIZE + 1;
-        var end = Math.min(currentPage * PAGE_SIZE, total);
-
-        var html = '<button class="btn btn-sm btn-outline-light" id="page-prev"' + (currentPage <= 1 ? ' disabled' : '') + '><i class="bi bi-chevron-left"></i></button>';
-
-        // Show page numbers with ellipsis for large page counts
-        var pages = [];
-        if (totalPages <= 7) {
-            for (var i = 1; i <= totalPages; i++) pages.push(i);
-        } else {
-            pages.push(1);
-            if (currentPage > 3) pages.push('...');
-            for (var i = Math.max(2, currentPage - 1); i <= Math.min(totalPages - 1, currentPage + 1); i++) {
-                pages.push(i);
-            }
-            if (currentPage < totalPages - 2) pages.push('...');
-            pages.push(totalPages);
-        }
-
-        pages.forEach(function(p) {
-            if (p === '...') {
-                html += '<span class="btn btn-sm disabled opacity-50">…</span>';
-            } else {
-                html += '<button class="btn btn-sm ' + (p === currentPage ? 'btn-primary' : 'btn-outline-light') + ' page-num-btn" data-page="' + p + '">' + p + '</button>';
-            }
-        });
-
-        html += '<button class="btn btn-sm btn-outline-light" id="page-next"' + (currentPage >= totalPages ? ' disabled' : '') + '><i class="bi bi-chevron-right"></i></button>';
-        html += '<span class="page-info">Showing ' + start + '–' + end + ' of ' + total + '</span>';
-
-        paginationDiv.innerHTML = html;
-
-        // Bind pagination events
-        var prevBtn = document.getElementById('page-prev');
-        var nextBtn = document.getElementById('page-next');
-        if (prevBtn) prevBtn.addEventListener('click', function() { if (currentPage > 1) { currentPage--; applyFilters(); } });
-        if (nextBtn) nextBtn.addEventListener('click', function() { if (currentPage < totalPages) { currentPage++; applyFilters(); } });
-        document.querySelectorAll('.page-num-btn').forEach(function(btn) {
-            btn.addEventListener('click', function() {
-                currentPage = parseInt(this.getAttribute('data-page'));
-                applyFilters();
-            });
-        });
-    }
-
-    // =====================
-    // CHECKBOX / SELECTION
-    // =====================
-    function bindRowCheckboxes() {
-        document.querySelectorAll('.row-checkbox').forEach(function(cb) {
-            cb.addEventListener('change', function() {
-                if (this.checked) {
-                    selectedIPs.add(this.value);
-                } else {
-                    selectedIPs.delete(this.value);
-                }
-                updateBatchBar();
-                updateSelectAllState();
-            });
-        });
-    }
-
-    selectAllCb.addEventListener('change', function() {
-        var checked = this.checked;
-        document.querySelectorAll('.row-checkbox').forEach(function(cb) {
-            cb.checked = checked;
-            if (checked) selectedIPs.add(cb.value);
-            else selectedIPs.delete(cb.value);
-        });
-        updateBatchBar();
-    });
-
-    function updateSelectAllState() {
-        var boxes = document.querySelectorAll('.row-checkbox');
-        if (boxes.length === 0) { selectAllCb.checked = false; selectAllCb.indeterminate = false; return; }
-        var checkedCount = 0;
-        boxes.forEach(function(cb) { if (cb.checked) checkedCount++; });
-        selectAllCb.checked = checkedCount === boxes.length;
-        selectAllCb.indeterminate = checkedCount > 0 && checkedCount < boxes.length;
-    }
+    function icon(name) { return node('i', 'bi ' + name); }
 
     function updateBatchBar() {
-        var count = selectedIPs.size;
-        batchCountNum.textContent = count;
-        if (count > 0) batchBar.classList.add('show');
-        else batchBar.classList.remove('show');
+        batchCountNum.textContent = selected.length;
+        batchBar.classList.toggle('show', selected.length > 0);
     }
 
-    // Batch delete
-    document.getElementById('batch-delete-btn').addEventListener('click', function() {
-        var ips = Array.from(selectedIPs);
-        if (ips.length === 0) return;
-        if (!confirm('Remove ' + ips.length + ' IP(s) from the blocklist?')) return;
+    // =====================
+    // DRILL-DOWN
+    // =====================
+    function openDrill(ip, category) {
+        var box = document.getElementById('drill-list');
+        var holder = node('div');
+        box.replaceChildren(holder);  // a new list for each count
+        document.getElementById('drill-title').textContent = ip + ': ' + category;
+        ui.list(holder, {
+            url: '/api/push-status/items?' + new URLSearchParams({ip: ip, category: category}),
+            empty: 'No matching devices.',
+            columns: [
+                {label: 'Device', render: function(r) { return r.friendly_name || r.device || r.hostname; }},
+                {label: 'Error', render: function(r) { return r.error_message || ''; }},
+                {label: 'Note', render: function(r) { return r.skip_reason ? 'Skipped: ' + r.skip_reason : r.note || ''; }}
+            ]
+        });
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('drill-modal')).show();
+    }
+    window.openDrill = openDrill;  // the honeypot tab uses it too
 
-        var btn = this;
-        var resultSpan = document.getElementById('batch-result');
-        btn.disabled = true;
-        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Deleting ' + ips.length + '...';
-        resultSpan.textContent = '';
+    // =====================
+    // BLOCKLIST ROWS
+    // =====================
+    function ipCell(entry) {
+        var cell = node('span');
+        cell.append(node('code', '', entry.ip_address));
+        entry.feed_sources.forEach(function(name) {
+            var badge = node('span', 'badge bg-info text-dark ms-1', name);
+            badge.title = 'Feed: ' + name;
+            cell.append(badge);
+        });
+        return cell;
+    }
 
-        fetch("{{ url_for('blocklist.remove_bulk') }}", {
+    function addedByCell(entry) {
+        var cell = node('span', '', entry.added_by);
+        if (entry.added_by.indexOf('dns:') === 0) {
+            var domain = entry.added_by.substring(4);
+            var badge = node('span', 'badge bg-info bg-opacity-25 text-info ms-1');
+            badge.title = 'DNS Block: ' + domain;
+            badge.append(icon('bi-globe2 me-1'), domain);
+            cell.append(badge);
+        }
+        if (entry.added_by.indexOf('honeypot:') === 0) {
+            cell.append(node('span', 'badge bg-warning bg-opacity-25 text-warning ms-1', 'OpenCanary'));
+        }
+        return cell;
+    }
+
+    function statusCell(entry) {
+        var cell = ui.status(entry.push_status, {
+            id: entry.ip_address,
+            onSelect: function(category) { openDrill(entry.ip_address, category); }
+        });
+        if (entry.route_notes) {
+            cell.append(node('small', 'text-body-secondary',
+                'Already blocked by a manual route: ' + entry.route_notes));
+        }
+        var skips = ui.skipText(entry.protected_skips);
+        if (skips) cell.append(node('small', 'text-body-secondary', skips));
+        return cell;
+    }
+
+    function button(className, label, action, ip) {
+        var element = node('button', 'btn btn-sm ' + className, label);
+        element.type = 'button';
+        element.dataset.action = action;
+        element.dataset.ip = ip;
+        element.dataset.focus = action + ' ' + ip;
+        return element;
+    }
+
+    function actionCell(entry) {
+        var ip = entry.ip_address;
+        var cell = node('div', 'd-flex align-items-center gap-1');
+        if (confirming === ip) {
+            cell.append(node('span', 'text-warning small', 'Remove?'),
+                        button('btn-danger', 'Yes', 'yes', ip),
+                        button('btn-secondary', 'No', 'no', ip));
+        } else {
+            var remove = button('btn-outline-danger', '', 'ask', ip);
+            remove.append(icon('bi-trash me-1'), 'Remove');
+            cell.append(remove);
+        }
+        return cell;
+    }
+
+    // The one summary of a request on many devices, with a link to its operation
+    function showSummary(summary) {
+        var box = document.getElementById('request-summary');
+        box.replaceChildren(document.createTextNode(summary.message + ' '));
+        if (summary.url) {
+            var link = node('a', 'alert-link', 'View progress');
+            link.href = summary.url;
+            box.append(link);
+        }
+        box.classList.remove('d-none');
+    }
+    window.showSummary = showSummary;  // the honeypot tab uses it too
+
+    function removeOne(ip, control) {
+        control.disabled = true;
+        fetch("{{ url_for('blocklist.remove_ip', ip='__IP__') }}".replace('__IP__', ip), {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ip_addresses: ips})
+            headers: {'Content-Type': 'application/json'}
         })
         .then(function(resp) { return resp.json(); })
         .then(function(data) {
-            btn.disabled = false;
-            btn.innerHTML = '<i class="bi bi-trash me-1"></i>Delete Selected';
-            if (data.success) {
-                resultSpan.textContent = data.message;
-                resultSpan.className = 'small text-success';
-                selectedIPs.clear();
-                updateBatchBar();
-                pollDashboard();
-            } else {
-                resultSpan.textContent = data.message;
-                resultSpan.className = 'small text-danger';
-            }
+            if (!data.success) return ui.toast(data.message, {type: 'error'});
+            if (data.summary) showSummary(data.summary);
+            // Unchecking the row takes a removed IP out of the selection
+            var box = control.closest('tr').querySelector('input[type=checkbox]');
+            if (box.checked) box.click();
+            confirming = null;
+            pollDashboard();
         })
-        .catch(function() {
-            btn.disabled = false;
-            btn.innerHTML = '<i class="bi bi-trash me-1"></i>Delete Selected';
-            resultSpan.textContent = 'Request failed.';
-            resultSpan.className = 'small text-danger';
+        .catch(function() { ui.toast('Request failed.', {type: 'error'}); });
+    }
+
+    listBox.addEventListener('click', function(e) {
+        var control = e.target.closest('[data-action]');
+        if (!control) return;
+        var ip = control.dataset.ip;
+        if (control.dataset.action === 'yes') return removeOne(ip, control);
+        confirming = control.dataset.action === 'ask' ? ip : null;
+        list.refresh();
+    });
+
+    // =====================
+    // SUMMARIES AND DEVICES
+    // =====================
+    var deviceIcons = {
+        pfsense: 'bi-fire text-warning', linux: 'bi-terminal text-info',
+        cisco_ios: 'bi-hdd-network text-primary', cisco_asa: 'bi-shield-lock text-danger',
+        fortinet: 'bi-shield-check text-success', palo_alto: 'bi-shield-fill text-info',
+        unifi: 'bi-wifi text-secondary'
+    };
+    var deviceTypeLabels = {
+        pfsense: 'pfSense', linux: 'Linux', cisco_ios: 'Cisco IOS', cisco_asa: 'Cisco ASA',
+        fortinet: 'Fortinet', palo_alto: 'Palo Alto', unifi: 'UniFi'
+    };
+    function capitalize(text) { return text.charAt(0).toUpperCase() + text.slice(1); }
+    function utc(value) { return value ? value.slice(0, 19).replace('T', ' ') + ' UTC' : '\u2014'; }
+
+    function deviceCard(d) {
+        var column = node('div', 'col-md-4 col-lg-3');
+        var card = node('div', 'card device-card h-100');
+        var body = node('div', 'card-body text-center py-4');
+        var picture = node('div', 'mb-2');
+        picture.style.fontSize = '2rem';
+        picture.append(icon(deviceIcons[d.device_type] || 'bi-hdd text-muted'));
+        body.append(picture, node('h6', 'card-title fw-semibold mb-1', d.friendly_name || d.hostname));
+        if (d.friendly_name) {
+            var host = node('p', 'card-text mb-1');
+            host.append(node('code', 'small', d.hostname));
+            body.append(host);
+        }
+        body.append(node('div', 'small text-body-secondary',
+                        deviceTypeLabels[d.device_type] || capitalize(d.device_type)),
+                    node('div', 'small text-body-secondary opacity-75 mb-2',
+                        capitalize(d.block_method.replace(/_/g, ' '))),
+                    node('span', 'badge rounded-pill ' + (d.status === 'online' ? 'bg-success'
+                        : d.status === 'offline' ? 'bg-danger' : 'bg-secondary'), capitalize(d.status)));
+        if (d.total_blocked > 0) {
+            body.append(node('div', 'mt-2 small text-body-secondary',
+                d.synced_count + '/' + d.total_blocked + ' rules synced'));
+        }
+        if (d.pending_count > 0) {
+            body.append(node('div', 'small text-warning', d.pending_count + ' IP(s) pending'));
+        }
+        if (d.status === 'offline') {
+            body.append(node('div', 'small text-body-secondary', 'Offline since ' + utc(d.offline_since)),
+                        node('div', 'small text-body-secondary', 'Next check ' + utc(d.next_check_at)));
+        }
+        card.append(body);
+        column.append(card);
+        return column;
+    }
+
+    // Above the Summary_Threshold: counts per state, the devices are on the Devices page
+    function deviceCounts(data) {
+        var box = node('div', 'd-flex flex-wrap align-items-center gap-2');
+        [['Online', data.online_count, 'bg-success'], ['Offline', data.offline_count, 'bg-danger'],
+         ['Unknown', data.total_devices - data.online_count - data.offline_count, 'bg-secondary']
+        ].forEach(function(state) {
+            box.append(node('span', 'badge rounded-pill ' + state[2], state[0] + ': ' + state[1]));
+        });
+        var link = node('a', 'ms-auto', 'View all ' + data.total_devices + ' devices');
+        link.href = "{{ url_for('devices.devices_page') }}#deviceStatusPanel";
+        box.append(link);
+        return box;
+    }
+
+    function showSummaries(data) {
+        var values = {
+            'stat-blocked': data.total_blocked, 'stat-devices': data.total_devices,
+            'stat-online': data.online_count, 'stat-offline': data.offline_count,
+            'sum-pending': data.operations.pending, 'sum-in_progress': data.operations.in_progress,
+            'sum-completed': data.operations.completed, 'sum-failed': data.operations.failed
+        };
+        Object.keys(values).forEach(function(id) {
+            document.getElementById(id).textContent = values[id];
+        });
+        var panel = document.getElementById('device-panel');
+        if (!data.devices.length) {
+            var empty = node('p', 'text-muted text-center mb-0 py-4', 'No devices registered. ');
+            var add = node('a', '', 'Add a device');
+            add.href = "{{ url_for('devices.devices_page') }}";
+            empty.append(add);
+            panel.replaceChildren(empty);
+            return;
+        }
+        if (data.devices.length > data.summary_threshold) {
+            panel.replaceChildren(deviceCounts(data));
+            return;
+        }
+        var row = node('div', 'row g-3');
+        row.append.apply(row, data.devices.map(deviceCard));
+        panel.replaceChildren(row);
+    }
+
+    var list = ui.list(listBox, {
+        url: "{{ url_for('dashboard.api_dashboard') }}",
+        data: firstPage,
+        pageSize: 25,
+        sort: '-added_at',
+        search: 'Search blocklist...',
+        empty: 'No blocked IPs',
+        filters: [{name: 'status', label: 'Push status', options: [
+            {value: 'pending', label: 'Pending'},
+            {value: 'in_progress', label: 'In Progress'},
+            {value: 'failed', label: 'Failed'}
+        ]}],
+        rowId: function(entry) { return entry.ip_address; },
+        columns: [
+            {label: 'IP Address / CIDR', sort: 'ip', render: ipCell},
+            {label: 'Added By', sort: 'added_by', render: addedByCell},
+            {label: 'Timestamp', sort: 'added_at', key: 'added_at'},
+            {label: 'Note', sort: 'note', render: function(e) { return e.note || '\u2014'; }},
+            {label: 'Push Status', render: statusCell},
+            {label: 'Actions', render: actionCell}
+        ],
+        onData: showSummaries,
+        onSelect: function(ids) { selected = ids; updateBatchBar(); }
+    });
+
+    // Batch delete
+    document.getElementById('batch-delete-btn').addEventListener('click', function() {
+        var ips = selected.slice();
+        if (ips.length === 0) return;
+        var btn = this;
+        ui.confirm('Remove ' + ips.length + ' IP(s) from the blocklist?').then(function(ok) {
+            if (!ok) return;
+
+            var resultSpan = document.getElementById('batch-result');
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Deleting ' + ips.length + '...';
+            resultSpan.textContent = '';
+
+            fetch("{{ url_for('blocklist.remove_bulk') }}", {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ip_addresses: ips})
+            })
+            .then(function(resp) { return resp.json(); })
+            .then(function(data) {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="bi bi-trash me-1"></i>Delete Selected';
+                if (data.summary) showSummary(data.summary);
+                resultSpan.textContent = data.summary ? '' : data.message;
+                resultSpan.className = 'small ' + (data.success ? 'text-success' : 'text-danger');
+                if (data.success) {
+                    list.clearSelection();
+                    pollDashboard();
+                }
+            })
+            .catch(function() {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="bi bi-trash me-1"></i>Delete Selected';
+                resultSpan.textContent = 'Request failed.';
+                resultSpan.className = 'small text-danger';
+            });
         });
     });
 
     document.getElementById('batch-clear-btn').addEventListener('click', function() {
-        selectedIPs.clear();
-        updateBatchBar();
-        document.querySelectorAll('.row-checkbox').forEach(function(cb) { cb.checked = false; });
-        selectAllCb.checked = false;
-        selectAllCb.indeterminate = false;
+        list.clearSelection();
     });
-
-    // =====================
-    // SEARCH
-    // =====================
-    searchInput.addEventListener('input', function() {
-        searchTerm = this.value;
-        currentPage = 1;
-        applyFilters();
-    });
-
-    // =====================
-    // SORTABLE COLUMNS
-    // =====================
-    document.querySelectorAll('th.sortable').forEach(function(header) {
-        header.style.cursor = 'pointer';
-        header.addEventListener('click', function() {
-            var col = this.getAttribute('data-col');
-            if (sortCol === col) {
-                sortAsc = !sortAsc;
-            } else {
-                sortCol = col;
-                sortAsc = true;
-            }
-            this.setAttribute('data-order', sortAsc ? 'asc' : 'desc');
-            applyFilters();
-        });
-    });
-
-    // =====================
-    // PUSH STATUS FILTER
-    // =====================
-    document.querySelectorAll('.push-filter-btn').forEach(function(btn) {
-        btn.addEventListener('click', function() {
-            document.querySelectorAll('.push-filter-btn').forEach(function(b) { b.classList.remove('active'); });
-            this.classList.add('active');
-            currentPushFilter = this.getAttribute('data-push-status');
-            currentPage = 1;
-            applyFilters();
-        });
-    });
-
-    // =====================
-    // REMOVE SINGLE IP
-    // =====================
-    function bindRemoveButtons() {
-        document.querySelectorAll('.remove-ip-btn').forEach(function(btn) {
-            btn.addEventListener('click', function() {
-                var ip = this.getAttribute('data-ip');
-                this.classList.add('d-none');
-                var confirmSpan = this.parentElement.querySelector('.remove-confirm[data-ip="' + ip + '"]');
-                if (confirmSpan) confirmSpan.classList.remove('d-none');
-            });
-        });
-        document.querySelectorAll('.remove-no-btn').forEach(function(btn) {
-            btn.addEventListener('click', function() {
-                var confirmSpan = this.closest('.remove-confirm');
-                confirmSpan.classList.add('d-none');
-                confirmSpan.parentElement.querySelector('.remove-ip-btn').classList.remove('d-none');
-            });
-        });
-        document.querySelectorAll('.remove-yes-btn').forEach(function(btn) {
-            btn.addEventListener('click', function() {
-                var ip = this.getAttribute('data-ip');
-                var row = this.closest('tr');
-                var confirmSpan = this.closest('.remove-confirm');
-                this.disabled = true;
-                this.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
-
-                fetch("{{ url_for('blocklist.remove_ip', ip='__IP__') }}".replace('__IP__', ip), {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'}
-                })
-                .then(function(resp) { return resp.json(); })
-                .then(function(data) {
-                    if (data.success) {
-                        row.style.transition = 'opacity 0.3s';
-                        row.style.opacity = '0';
-                        selectedIPs.delete(ip);
-                        setTimeout(function() { pollDashboard(); }, 300);
-                    } else {
-                        confirmSpan.innerHTML = '<span class="text-danger small">' + esc(data.message) + '</span>';
-                    }
-                })
-                .catch(function() {
-                    confirmSpan.innerHTML = '<span class="text-danger small">Request failed.</span>';
-                });
-            });
-        });
-    }
 
     // =====================
     // ADD IP (AJAX)
@@ -854,7 +637,8 @@
             })
             .then(function(resp) { return resp.json(); })
             .then(function(data) {
-                resultSpan.textContent = data.message;
+                if (data.summary) showSummary(data.summary);
+                resultSpan.textContent = data.summary ? '' : data.message;
                 resultSpan.className = 'ms-2 ' + (data.success ? 'text-success' : 'text-danger');
                 btn.disabled = false;
                 btn.innerHTML = '<i class="bi bi-plus-circle me-1"></i>Block IP';
@@ -887,10 +671,24 @@
         this.classList.toggle('active', !visible);
     });
 
+    // Must not accept what the server rejects: one such line fails the whole batch
     function isValidIPorCIDR(s) {
-        if (/^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/.test(s)) return true;
-        if (/^[0-9a-fA-F:]+(::[0-9a-fA-F:]*)?(%\w+)?(\/\d{1,3})?$/.test(s) && s.indexOf(':') !== -1) return true;
-        return false;
+        var parts = s.split('/');
+        if (parts.length > 2) return false;
+        var address = parts[0];
+        var v6 = address.indexOf(':') !== -1;
+        if (parts.length === 2) {
+            var prefix = Number(parts[1]);
+            if (!/^\d{1,3}$/.test(parts[1]) || prefix < 1 || prefix > (v6 ? 128 : 32)) return false;
+        }
+        if (v6) {
+            if (!/^[0-9a-fA-F:.]+$/.test(address)) return false;  // no zone ID
+            try { new URL('http://[' + address + ']'); return true; } catch (e) { return false; }
+        }
+        var octets = address.split('.');
+        return octets.length === 4 && octets.every(function(o) {
+            return /^(0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255;  // no leading zeros
+        });
     }
 
     bulkTextarea.addEventListener('input', function() {
@@ -923,41 +721,44 @@
             resultSpan.className = 'small text-danger';
             return;
         }
-        if (invalid.length > 0) {
-            if (!confirm(invalid.length + ' invalid entries will be skipped. Continue with ' + valid.length + ' valid IP(s)?')) return;
-        }
-
         var btn = this;
-        btn.disabled = true;
-        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Adding ' + valid.length + ' IPs...';
-        resultSpan.textContent = '';
-        errDiv.innerHTML = '';
+        var proceed = invalid.length > 0
+            ? ui.confirm(invalid.length + ' invalid entries will be skipped. Continue with ' + valid.length + ' valid IP(s)?', {okClass: 'btn-primary'})
+            : Promise.resolve(true);
+        proceed.then(function(ok) {
+            if (!ok) return;
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Adding ' + valid.length + ' IPs...';
+            resultSpan.textContent = '';
+            errDiv.innerHTML = '';
 
-        fetch("{{ url_for('blocklist.add_bulk') }}", {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ip_addresses: valid, note: 'Bulk add'})
-        })
-        .then(function(resp) { return resp.json(); })
-        .then(function(data) {
-            btn.disabled = false;
-            btn.innerHTML = '<i class="bi bi-plus-circle me-1"></i>Block All';
-            if (data.success) {
-                resultSpan.textContent = data.message;
-                resultSpan.className = 'small text-success';
-                bulkTextarea.value = '';
-                bulkCountSpan.textContent = '';
-                pollDashboard();
-            } else {
-                resultSpan.textContent = data.message;
+            fetch("{{ url_for('blocklist.add_bulk') }}", {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ip_addresses: valid, note: 'Bulk add'})
+            })
+            .then(function(resp) { return resp.json(); })
+            .then(function(data) {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="bi bi-plus-circle me-1"></i>Block All';
+                if (data.success) {
+                    if (data.summary) showSummary(data.summary);
+                    resultSpan.textContent = data.summary ? '' : data.message;
+                    resultSpan.className = 'small text-success';
+                    bulkTextarea.value = '';
+                    bulkCountSpan.textContent = '';
+                    pollDashboard();
+                } else {
+                    resultSpan.textContent = data.message;
+                    resultSpan.className = 'small text-danger';
+                }
+            })
+            .catch(function() {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="bi bi-plus-circle me-1"></i>Block All';
+                resultSpan.textContent = 'Request failed.';
                 resultSpan.className = 'small text-danger';
-            }
-        })
-        .catch(function() {
-            btn.disabled = false;
-            btn.innerHTML = '<i class="bi bi-plus-circle me-1"></i>Block All';
-            resultSpan.textContent = 'Request failed.';
-            resultSpan.className = 'small text-danger';
+            });
         });
     });
 
@@ -1017,34 +818,36 @@
     var clearStatsBtn = document.getElementById('clear-stats-btn');
     if (clearStatsBtn) {
         clearStatsBtn.addEventListener('click', function() {
-            if (!confirm('Clear pending, in-progress, and failed push statuses?')) return;
-            var resultSpan = document.getElementById('clear-stats-result');
-            clearStatsBtn.disabled = true;
-            clearStatsBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Clearing...';
-            resultSpan.textContent = '';
+            ui.confirm('Clear pending, in-progress, and failed push statuses?').then(function(ok) {
+                if (!ok) return;
+                var resultSpan = document.getElementById('clear-stats-result');
+                clearStatsBtn.disabled = true;
+                clearStatsBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Clearing...';
+                resultSpan.textContent = '';
 
-            fetch('/api/dashboard/clear-stats', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'}
-            })
-            .then(function(resp) { return resp.json(); })
-            .then(function(data) {
-                if (data.success) {
-                    resultSpan.textContent = 'Stats cleared.';
-                    resultSpan.className = 'ms-2 small text-success';
-                    pollDashboard();
-                } else {
-                    resultSpan.textContent = data.message || 'Clear failed.';
+                fetch('/api/dashboard/clear-stats', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'}
+                })
+                .then(function(resp) { return resp.json(); })
+                .then(function(data) {
+                    if (data.success) {
+                        resultSpan.textContent = 'Stats cleared.';
+                        resultSpan.className = 'ms-2 small text-success';
+                        pollDashboard();
+                    } else {
+                        resultSpan.textContent = data.message || 'Clear failed.';
+                        resultSpan.className = 'ms-2 small text-danger';
+                    }
+                    clearStatsBtn.disabled = false;
+                    clearStatsBtn.innerHTML = '<i class="bi bi-eraser me-1"></i>Clear Stats';
+                })
+                .catch(function() {
+                    resultSpan.textContent = 'Request failed.';
                     resultSpan.className = 'ms-2 small text-danger';
-                }
-                clearStatsBtn.disabled = false;
-                clearStatsBtn.innerHTML = '<i class="bi bi-eraser me-1"></i>Clear Stats';
-            })
-            .catch(function() {
-                resultSpan.textContent = 'Request failed.';
-                resultSpan.className = 'ms-2 small text-danger';
-                clearStatsBtn.disabled = false;
-                clearStatsBtn.innerHTML = '<i class="bi bi-eraser me-1"></i>Clear Stats';
+                    clearStatsBtn.disabled = false;
+                    clearStatsBtn.innerHTML = '<i class="bi bi-eraser me-1"></i>Clear Stats';
+                });
             });
         });
     }
@@ -1052,118 +855,8 @@
     // =====================
     // LIVE POLLING
     // =====================
-    function pollDashboard() {
-        Promise.all([
-            fetch('/api/dashboard').then(function(r) { return r.json(); }),
-            fetch('/api/operations').then(function(r) { return r.json(); })
-        ])
-        .then(function(results) {
-            var data = results[0];
-            var opsData = results[1];
-
-            // Update stat cards
-            var el;
-            el = document.getElementById('stat-blocked');
-            if (el) el.textContent = data.total_blocked;
-            el = document.getElementById('stat-devices');
-            if (el) el.textContent = data.total_devices;
-            el = document.getElementById('stat-online');
-            if (el) el.textContent = data.online_count;
-            el = document.getElementById('stat-offline');
-            if (el) el.textContent = data.offline_count;
-
-            // Update device panel
-            var deviceContainer = document.getElementById('device-panel');
-            if (deviceContainer && data.devices) {
-                if (data.devices.length === 0) {
-                    deviceContainer.innerHTML =
-                        '<div class="text-center py-4">' +
-                        '<i class="bi bi-hdd-network d-block mb-2" style="font-size:2rem;opacity:0.3"></i>' +
-                        '<p class="text-muted mb-0">No devices registered.</p></div>';
-                } else {
-                    var html = '<div class="row g-3">';
-                    var deviceIcons = {
-                        'pfsense': '<i class="bi bi-fire text-warning"></i>',
-                        'linux': '<i class="bi bi-terminal text-info"></i>',
-                        'cisco_ios': '<i class="bi bi-hdd-network text-primary"></i>',
-                        'cisco_asa': '<i class="bi bi-shield-lock text-danger"></i>',
-                        'fortinet': '<i class="bi bi-shield-check text-success"></i>',
-                        'palo_alto': '<i class="bi bi-shield-fill text-info"></i>',
-                        'unifi': '<i class="bi bi-wifi text-secondary"></i>'
-                    };
-                    var deviceTypeLabels = {
-                        'pfsense': 'pfSense',
-                        'linux': 'Linux',
-                        'cisco_ios': 'Cisco IOS',
-                        'cisco_asa': 'Cisco ASA',
-                        'fortinet': 'Fortinet',
-                        'palo_alto': 'Palo Alto',
-                        'unifi': 'UniFi'
-                    };
-                    data.devices.forEach(function(d) {
-                        var icon = deviceIcons[d.device_type] || '<i class="bi bi-hdd text-muted"></i>';
-                        var statusClass = d.status === 'online' ? 'bg-success'
-                            : d.status === 'offline' ? 'bg-danger' : 'bg-secondary';
-                        var statusIcon = d.status === 'online' ? 'bi-circle-fill'
-                            : d.status === 'offline' ? 'bi-circle' : 'bi-question-circle';
-                        var displayName = d.friendly_name || d.hostname;
-                        var hostnameRow = d.friendly_name
-                            ? '<p class="card-text mb-1"><small class="text-body-secondary"><code>' + esc(d.hostname) + '</code></small></p>'
-                            : '';
-                        var blockMethod = d.block_method ? d.block_method.replace(/_/g, ' ').replace(/\b\w/g, function(c) { return c.toUpperCase(); }) : '';
-                        var syncRow = d.total_blocked > 0
-                            ? '<div class="mt-2"><small class="text-body-secondary">' + d.synced_count + '/' + d.total_blocked + ' rules synced</small></div>'
-                            : '';
-                        html += '<div class="col-md-4 col-lg-3">' +
-                            '<div class="card device-card h-100"><div class="card-body text-center py-4">' +
-                            '<div class="mb-2" style="font-size:2rem">' + icon + '</div>' +
-                            '<h6 class="card-title fw-semibold mb-1">' + esc(displayName) + '</h6>' +
-                            hostnameRow +
-                            '<p class="card-text mb-2"><small class="text-body-secondary">' + (deviceTypeLabels[d.device_type] || d.device_type.charAt(0).toUpperCase() + d.device_type.slice(1)) + '</small>' +
-                            (blockMethod ? '<br><small class="text-body-secondary opacity-75">' + blockMethod + '</small>' : '') +
-                            '</p>' +
-                            '<span class="badge rounded-pill ' + statusClass + '">' +
-                            '<i class="bi ' + statusIcon + ' me-1" style="font-size:0.5rem;vertical-align:middle"></i>' +
-                            d.status.charAt(0).toUpperCase() + d.status.slice(1) + '</span>' +
-                            syncRow +
-                            '</div></div></div>';
-                    });
-                    html += '</div>';
-                    deviceContainer.innerHTML = html;
-                }
-            }
-
-            // Update blocklist data — preserve current page & selections
-            allData = data.blocklist || [];
-
-            // Prune selections that no longer exist
-            var currentIPs = new Set(allData.map(function(e) { return e.ip_address; }));
-            selectedIPs.forEach(function(ip) {
-                if (!currentIPs.has(ip)) selectedIPs.delete(ip);
-            });
-
-            applyFilters();
-
-            // Update push summary from operations API
-            var summary = opsData.summary || {};
-            el = document.getElementById('sum-pending');
-            if (el) el.textContent = summary.pending || 0;
-            el = document.getElementById('sum-in_progress');
-            if (el) el.textContent = summary.in_progress || 0;
-            el = document.getElementById('sum-completed');
-            if (el) el.textContent = summary.completed || 0;
-            el = document.getElementById('sum-failed');
-            if (el) el.textContent = summary.failed || 0;
-        })
-        .catch(function() {});
-    }
-
-    // Initial render
-    applyFilters();
-
-    // Start polling
-    pollDashboard();
-    setInterval(pollDashboard, POLL_INTERVAL);
+    // list.refresh is the only request of this kind, one at a time
+    var pollDashboard = ui.poll('dashboard', list.refresh, POLL_INTERVAL);
 })();
 </script>
 {% endblock %}

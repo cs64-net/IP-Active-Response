@@ -1,5 +1,6 @@
 """SQLite database initialization and connection helpers for SOC IP Blocker."""
 
+import json
 import logging
 import os
 import sqlite3
@@ -9,6 +10,7 @@ from contextlib import contextmanager
 from werkzeug.security import generate_password_hash
 
 from config import Config
+from services.ip_validation import parse_network
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
@@ -227,6 +229,347 @@ CREATE TABLE IF NOT EXISTS dns_resolved_ips (
 CREATE INDEX IF NOT EXISTS idx_dns_resolved_ips_entry_id ON dns_resolved_ips(dns_block_entry_id);
 CREATE INDEX IF NOT EXISTS idx_dns_resolved_ips_ip ON dns_resolved_ips(ip_address);
 """
+
+# Columns added for the engine scale review: (table, column, definition)
+ENGINE_COLUMNS = (
+    ("operation_queue", "pending_ips", "TEXT"),
+    ("managed_devices", "pending_name", "TEXT"),
+    ("managed_devices", "previous_name", "TEXT"),
+    ("managed_devices", "rename_state", "TEXT"),
+    ("operation_queue", "held", "INTEGER DEFAULT 0"),
+    ("operation_queue", "failure_kind", "TEXT"),
+    ("operation_queue", "ip_errors", "TEXT"),
+    ("operation_queue", "ip_count", "INTEGER"),
+    ("operation_queue", "remaining_count", "INTEGER"),
+    ("operation_queue", "superseded_count", "INTEGER DEFAULT 0"),
+    ("push_statuses", "exclude_reason", "TEXT"),
+    ("push_statuses", "cleared", "INTEGER DEFAULT 0"),
+    ("push_statuses", "note", "TEXT"),
+    ("operation_queue", "ip_notes", "TEXT"),
+    ("operation_queue", "dismissed_at", "TIMESTAMP"),
+    ("managed_devices", "offline_since", "TIMESTAMP"),
+    ("managed_devices", "next_check_at", "TIMESTAMP"),
+    ("managed_devices", "last_scheduled_check_at", "TIMESTAMP"),
+    ("managed_devices", "check_delay", "INTEGER DEFAULT 0"),
+    ("managed_devices", "release_delay", "INTEGER DEFAULT 0"),
+    ("managed_devices", "release_not_before", "TIMESTAMP"),
+    ("managed_devices", "last_attempt_at", "TIMESTAMP"),
+    ("managed_devices", "recovery_pending", "INTEGER DEFAULT 0"),
+    ("managed_devices", "decommissioning", "INTEGER DEFAULT 0"),
+    ("app_settings", "offline_max_check_interval", "INTEGER DEFAULT 3600"),
+    ("app_settings", "full_resync_after_offline_hours", "INTEGER DEFAULT 24"),
+    ("app_settings", "status_summary_threshold", "INTEGER DEFAULT 20"),
+    ("managed_devices", "last_full_push_at", "TIMESTAMP"),
+    ("app_settings", "full_resync_interval_hours", "INTEGER DEFAULT 24"),
+    ("app_settings", "check_timeout", "INTEGER DEFAULT 10"),
+    ("app_settings", "offline_failure_threshold", "INTEGER DEFAULT 1"),
+    ("managed_devices", "failed_checks", "INTEGER DEFAULT 0"),
+    ("app_settings", "feed_warning_threshold", "INTEGER DEFAULT 500"),
+    ("app_settings", "default_object_name", "TEXT DEFAULT 'SOC_BLOCKLIST'"),
+    ("managed_devices", "protected_addresses", "TEXT DEFAULT ''"),
+    # Marks that the pfSense names below have been set
+    ("app_settings", "pfsense_names_kept", "INTEGER DEFAULT 1"),
+)
+
+
+def _table_exists(conn, name):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def _seed_device_records(conn):
+    """Record every IP that may be on a device, when upgrading an older database.
+
+    This runs once per database, so it errs towards too many records: removing
+    an absent IP does nothing, while a missing record leaves a block on a device
+    that nothing will remove. Only a ``success`` push status with no outstanding
+    removal gives a confirmed record.
+
+    A push status alone is not enough. A failed Sync overwrites ``success`` with
+    ``failed``, unblocking deletes the status, and Clear Stats deletes every
+    status that is not ``success``. The queue rows, which earlier versions never
+    purge, cover those cases.
+
+    A pfSense device keeps null routes and the alias in separate places, and a
+    method switch could leave entries under the old one. Its records therefore
+    name both methods, and a completed removal, which ran under one of them,
+    does not drop an IP from the add history.
+    """
+    pfsense = {device_id for (device_id,) in conn.execute(
+        "SELECT id FROM managed_devices WHERE device_type = 'pfsense'")}
+    records = {}  # (device_id, ip) -> confirmed
+    last_add = {}  # (device_id, ip) -> latest time an add row was active
+    last_removed = {}  # (device_id, ip) -> latest start of a completed removal
+    outstanding = set()  # (device_id, ip) of removals that did not complete
+    linux_removals = set()
+    skipped = set()
+
+    def keys(device_id, values):
+        for value in values:
+            try:
+                yield device_id, str(parse_network(value))
+            except ValueError:  # never send such a value to a device
+                skipped.add(repr(value))
+
+    def stored_list(text):
+        try:
+            values = json.loads(text)
+        except (TypeError, ValueError):
+            values = None
+        if not isinstance(values, list):
+            skipped.add(repr(text))
+            return []
+        return values
+
+    for device_id, ip, status in conn.execute(
+        """SELECT ps.device_id, be.ip_address, ps.status
+           FROM push_statuses ps
+           JOIN block_entries be ON be.id = ps.block_entry_id
+           JOIN managed_devices d ON d.id = ps.device_id"""
+    ):
+        for key in keys(device_id, [ip]):
+            records[key] = records.get(key, False) or status == "success"
+
+    for (device_id, device_type, action, status, all_ips, pending_ips, superseded,
+         created_at, started_at, completed_at) in conn.execute(
+        """SELECT q.device_id, d.device_type, q.action, q.status, q.ip_addresses,
+                  q.pending_ips, q.superseded_count,
+                  q.created_at, q.started_at, q.completed_at
+           FROM operation_queue q JOIN managed_devices d ON d.id = q.device_id"""
+    ):
+        if action == "add":
+            active = max(str(t or "") for t in (created_at, started_at, completed_at))
+            for key in keys(device_id, stored_list(all_ips)):
+                last_add[key] = max(active, last_add.get(key, ""))
+        elif status == "completed":
+            # A compacted row completed without removing its superseded IPs
+            if started_at and not superseded:
+                for key in keys(device_id, stored_list(all_ips)):
+                    last_removed[key] = max(str(started_at), last_removed.get(key, ""))
+        else:
+            remaining = stored_list(all_ips if pending_ips is None else pending_ips)
+            for key in keys(device_id, remaining):
+                outstanding.add(key)
+                if device_type == "linux" and status != "cancelled":
+                    linux_removals.add(key)
+
+    # Except on pfSense, an add stays undone only if a removal started strictly after it. One batch
+    # stamps all its rows with the same start, so a tie counts as still present.
+    # A listed IP is recorded regardless: a removal row can complete without
+    # having sent an IP that was blocked again in the meantime.
+    listed = {key for (ip,) in conn.execute("SELECT ip_address FROM block_entries")
+              for key in keys(None, [ip])}
+    for key, active in last_add.items():
+        if (key[0] in pfsense or (None, key[1]) in listed
+                or not last_removed.get(key, "") > active):
+            records.setdefault(key, False)
+
+    # Routes still waiting for their ownership tag are on the device
+    for device_id, ip in conn.execute(
+        """SELECT b.device_id, b.ip_address FROM linux_tag_backlog b
+           JOIN managed_devices d ON d.id = b.device_id"""
+    ).fetchall():
+        for key in keys(device_id, [ip]):
+            records.setdefault(key, False)
+
+    records.update(dict.fromkeys(outstanding, False))
+
+    both = json.dumps(["null_route", "floating_rule"])
+    conn.executemany(
+        "INSERT INTO device_records (device_id, ip, confirmed, methods, seeded) "
+        "VALUES (?, ?, ?, ?, 1)",
+        ((device_id, ip, int(confirmed), both if device_id in pfsense else None)
+         for (device_id, ip), confirmed in records.items()),
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO linux_tag_backlog (device_id, ip_address) VALUES (?, ?)",
+        linux_removals,
+    )
+    if skipped:
+        logging.getLogger(__name__).warning(
+            "No device record for unreadable or unsafe values: %s", ", ".join(sorted(skipped)))
+
+
+def _create_device_tables(conn):
+    """Create ``device_records`` and ``failed_items``, seeding them on upgrade.
+
+    The seeding happens only in the transaction that creates ``device_records``.
+    It marks its records ``seeded``. A database seeded before that column existed
+    gets the mark once, when the column is added, on the unconfirmed records that
+    are pending removals.
+    """
+    seed = not _table_exists(conn, "device_records")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS device_records (
+               device_id INTEGER NOT NULL REFERENCES managed_devices(id) ON DELETE CASCADE,
+               ip TEXT NOT NULL,
+               confirmed INTEGER NOT NULL DEFAULT 0,
+               methods TEXT,
+               PRIMARY KEY (device_id, ip)
+           )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS failed_items (
+               device_id INTEGER NOT NULL REFERENCES managed_devices(id) ON DELETE CASCADE,
+               ip TEXT NOT NULL,
+               action TEXT NOT NULL CHECK(action IN ('add', 'remove')),
+               kind TEXT NOT NULL,
+               message TEXT,
+               operation_id TEXT,
+               failed_at TIMESTAMP,
+               resolved_at TIMESTAMP,
+               dismissed_at TIMESTAMP,
+               PRIMARY KEY (device_id, ip, action)
+           )"""
+    )
+    # IPs left off a device because they cover a protected address (Requirement 22)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS lockout_skips (
+               device_id INTEGER NOT NULL REFERENCES managed_devices(id) ON DELETE CASCADE,
+               ip TEXT NOT NULL,
+               address TEXT NOT NULL,
+               PRIMARY KEY (device_id, ip)
+           )"""
+    )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(device_records)")}
+    if "updated_at" not in columns:
+        conn.execute("ALTER TABLE device_records ADD COLUMN updated_at TIMESTAMP")
+    if "seeded" not in columns:
+        conn.execute("ALTER TABLE device_records ADD COLUMN seeded INTEGER DEFAULT 0")
+        if not seed:
+            conn.execute(
+                """UPDATE device_records SET seeded = 1
+                   WHERE confirmed = 0
+                     AND (device_id IN (SELECT id FROM managed_devices WHERE decommissioning = 1)
+                          OR ip NOT IN (SELECT ip_address FROM block_entries))"""
+            )
+    if not seed:
+        return
+
+    _seed_device_records(conn)
+
+    # Left by the held-row model, which kept these on push statuses and queue rows
+    conn.execute(
+        """INSERT OR IGNORE INTO failed_items (device_id, ip, action, kind, message, failed_at)
+           SELECT ps.device_id, be.ip_address, 'add', ps.exclude_reason,
+                  ps.error_message, ps.pushed_at
+           FROM push_statuses ps
+           JOIN block_entries be ON be.id = ps.block_entry_id
+           JOIN managed_devices d ON d.id = ps.device_id
+           WHERE ps.exclude_reason IS NOT NULL AND ps.status != 'success'"""
+    )
+    conn.execute(
+        """UPDATE operation_queue
+           SET status = 'cancelled', failure_kind = 'offline',
+               error_message = 'device offline', next_retry_at = NULL,
+               completed_at = CURRENT_TIMESTAMP
+           WHERE held = 1 AND status IN ('pending', 'in_progress', 'failed')"""
+    )
+
+
+def _migrate_engine_schema(conn):
+    """Add the engine columns and indexes and fill them for existing rows.
+
+    Additive and idempotent. Runs in one transaction, which the caller commits.
+    """
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+
+    added = set()
+    for table, column, definition in ENGINE_COLUMNS:
+        if column not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            added.add(column)
+
+    # A person also wants an IP that a feed, DNS entry or honeypot listed first
+    if "manual_hold" not in {row[1] for row in conn.execute("PRAGMA table_info(block_entries)")}:
+        conn.execute("ALTER TABLE block_entries ADD COLUMN manual_hold INTEGER DEFAULT 0")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_push_statuses_device_status ON push_statuses(device_id, status)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_opq_dispatch ON operation_queue(status, held, next_retry_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_opq_device_status ON operation_queue(device_id, status)"
+    )
+    # Few statuses carry a note, and the operations page reads them on each poll
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_push_statuses_noted ON push_statuses(device_id) "
+        "WHERE note <> ''"
+    )
+    # List views (Requirement 24)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_log(user)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_opq_created ON operation_queue(created_at, id)"
+    )
+
+    conn.execute(
+        """UPDATE operation_queue
+           SET ip_count = CASE WHEN json_valid(ip_addresses)
+                               THEN json_array_length(ip_addresses) ELSE 0 END
+           WHERE ip_count IS NULL"""
+    )
+    conn.execute(
+        """UPDATE operation_queue
+           SET remaining_count = CASE status WHEN 'completed' THEN 0 ELSE ip_count END
+           WHERE remaining_count IS NULL"""
+    )
+    # Terminal rows from the previous version, classified with its keyword list
+    conn.execute(
+        """UPDATE operation_queue
+           SET failure_kind = CASE
+               WHEN instr(lower(error_message), 'authentication')
+                 OR instr(lower(error_message), 'auth fail')
+                 OR instr(lower(error_message), 'login fail')
+                 OR instr(lower(error_message), '401')
+                 OR instr(lower(error_message), '403')
+                 OR instr(lower(error_message), 'permission denied') THEN 'auth'
+               WHEN instr(lower(error_message), 'invalid config') THEN 'config'
+               WHEN instr(lower(error_message), 'capacity limit reached')
+                 OR instr(lower(error_message), 'networkaclentry') THEN 'capacity'
+               ELSE 'rejected'
+           END
+           WHERE failure_kind IS NULL AND status = 'failed'
+             AND (next_retry_at IS NULL OR attempt_count >= max_attempts)"""
+    )
+    # Only when the column is new, so that a later run never sets the flag again.
+    # A cancelled cleanup left the device in service.
+    if "decommissioning" in added:
+        conn.execute(
+            """UPDATE managed_devices SET decommissioning = 1
+               WHERE id IN (SELECT device_id FROM operation_queue
+                            WHERE source = 'decommission' AND status != 'cancelled')"""
+        )
+
+    # Earlier versions always used this alias on pfSense, whatever group_name held
+    # (Requirement 20.5). Its own marker: default_object_name may already exist.
+    if "pfsense_names_kept" in added:
+        conn.execute(
+            "UPDATE managed_devices SET group_name = 'soc_blocklist' WHERE device_type = 'pfsense'")
+
+    # Linux routes added by the previous version carry no ownership tag. Record
+    # them once, when the table is created: later success records are tagged routes,
+    # and unblocking removes the records before the routes are tagged.
+    if not _table_exists(conn, "linux_tag_backlog"):
+        conn.execute(
+            """CREATE TABLE linux_tag_backlog (
+                   device_id INTEGER NOT NULL REFERENCES managed_devices(id) ON DELETE CASCADE,
+                   ip_address TEXT NOT NULL,
+                   PRIMARY KEY (device_id, ip_address)
+               )"""
+        )
+        conn.execute(
+            """INSERT INTO linux_tag_backlog (device_id, ip_address)
+               SELECT ps.device_id, be.ip_address
+               FROM push_statuses ps
+               JOIN block_entries be ON be.id = ps.block_entry_id
+               JOIN managed_devices d ON d.id = ps.device_id
+               WHERE d.device_type = 'linux' AND ps.status = 'success'"""
+        )
+
+    _create_device_tables(conn)
 
 
 def init_db(db_path=None):
@@ -594,6 +937,8 @@ def init_db(db_path=None):
                 (Config.MONITOR_INTERVAL, Config.DEFAULT_BLOCK_METHOD),
             )
 
+        _migrate_engine_schema(conn)
+
         conn.commit()
     except Exception:
         conn.rollback()
@@ -632,6 +977,33 @@ class ConnectionPool:
             self._semaphore.release()
 
 
+# Idle connections of a thread inside ``reuse_connections``
+_reuse = threading.local()
+
+
+@contextmanager
+def reuse_connections(db_path=None):
+    """Within the block, ``get_db`` on this thread reuses its connections.
+
+    Opening a connection parses the schema, and closing the last one to a WAL
+    database checkpoints it and deletes the WAL file, so a worker that commits
+    thousands of short transactions spends most of its time on both.
+    Transactions, pragmas and durability are those of a new connection: each
+    ``get_db`` block still commits or rolls back on exit, and a nested block
+    still gets a connection of its own.
+    """
+    if getattr(_reuse, "idle", None) is not None:
+        yield
+        return
+    _reuse.path, _reuse.idle = db_path or Config.DATABASE_PATH, []
+    try:
+        yield
+    finally:
+        idle, _reuse.idle = _reuse.idle, None
+        for conn in idle:
+            conn.close()
+
+
 @contextmanager
 def get_db(db_path=None):
     """Context manager that yields a SQLite connection with transaction support.
@@ -647,11 +1019,19 @@ def get_db(db_path=None):
     if db_path is None:
         db_path = Config.DATABASE_PATH
 
-    conn = sqlite3.connect(db_path)
+    idle = getattr(_reuse, "idle", None)
+    if idle is not None and _reuse.path != db_path:
+        idle = None
+
+    if idle:
+        conn = idle.pop()
+    else:
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA foreign_keys=ON")
+
     try:
         yield conn
         conn.commit()
@@ -659,4 +1039,9 @@ def get_db(db_path=None):
         conn.rollback()
         raise
     finally:
-        conn.close()
+        if conn.in_transaction:  # left by an exception that is not an Exception
+            conn.rollback()
+        if idle is None:
+            conn.close()
+        else:
+            idle.append(conn)

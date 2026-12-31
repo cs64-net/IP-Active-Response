@@ -118,7 +118,7 @@
 {% block content %}
 <!-- Page Header with Refresh -->
 <div class="d-flex justify-content-between align-items-center mb-3">
-    <div></div>
+    <h1 class="page-title mb-0">Honey Pot</h1>
     <button type="button" class="btn btn-sm btn-outline-secondary" onclick="window.location.reload()">
         <i class="bi bi-arrow-clockwise me-1"></i>Refresh
     </button>
@@ -239,7 +239,7 @@
                         <td class="small text-muted">{{ instance.last_alert_at or '—' }}</td>
                         <td><span class="badge bg-primary bg-opacity-25">{{ instance.alert_count or 0 }}</span></td>
                         <td>
-                            <form method="POST" action="{{ url_for('honeypot.delete_instance', instance_id=instance.id) }}" class="d-inline" onsubmit='return confirm({{ ("Delete instance " ~ instance.name ~ "? This will also remove associated alerts, block entries, and unblock any IPs that were only blocked by this instance.")|tojson }})'>
+                            <form method="POST" action="{{ url_for('honeypot.delete_instance', instance_id=instance.id) }}" class="d-inline" data-confirm="Delete instance {{ instance.name }}? This will also remove associated alerts, block entries, and unblock any IPs that were only blocked by this instance.">
                                 <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete instance">
                                     <i class="bi bi-trash"></i>
                                 </button>
@@ -264,7 +264,7 @@
 <div class="card honeypot-card mb-4">
     <div class="card-header d-flex justify-content-between align-items-center">
         <h5 class="mb-0"><i class="bi bi-exclamation-triangle me-2"></i>Alert History</h5>
-        <span class="text-muted small">{{ alerts_total }} alert{{ 's' if alerts_total != 1 else '' }} total</span>
+        <span class="text-muted small" id="hp-alert-total"></span>
     </div>
     <div class="card-body">
         <!-- Search -->
@@ -287,106 +287,7 @@
             </div>
         </form>
 
-        <!-- Alerts Table -->
-        <div class="table-responsive">
-            <table class="table table-hover mb-0">
-                <thead>
-                    <tr>
-                        <th>Attacker IP</th>
-                        <th>Service</th>
-                        <th>Instance</th>
-                        <th>Timestamp</th>
-                        <th>Status</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for alert in alerts %}
-                    <tr class="alert-row" onclick="toggleAlertDetail('alert-detail-{{ loop.index }}', this)">
-                        <td><code>{{ alert.attacker_ip }}</code></td>
-                        <td>
-                            {% set svc = alert.service_name %}
-                            {% if svc in ('ssh',) %}
-                                <span class="badge bg-danger bg-opacity-50">{{ svc }}</span>
-                            {% elif svc in ('ftp', 'telnet') %}
-                                <span class="badge bg-warning bg-opacity-50 text-dark">{{ svc }}</span>
-                            {% elif svc in ('http', 'httpproxy') %}
-                                <span class="badge bg-info bg-opacity-50">{{ svc }}</span>
-                            {% elif svc in ('portscan',) %}
-                                <span class="badge bg-danger bg-opacity-75">{{ svc }}</span>
-                            {% elif svc in ('smb', 'rdp', 'vnc') %}
-                                <span class="badge bg-primary bg-opacity-50">{{ svc }}</span>
-                            {% elif svc in ('mysql', 'mssql', 'redis') %}
-                                <span class="badge bg-success bg-opacity-50">{{ svc }}</span>
-                            {% elif svc == 'unknown' %}
-                                <span class="badge bg-secondary bg-opacity-25">{{ svc }}</span>
-                            {% else %}
-                                <span class="badge bg-secondary bg-opacity-50">{{ svc }}</span>
-                            {% endif %}
-                        </td>
-                        <td>{{ alert.instance_name or '—' }}</td>
-                        <td class="small text-muted">{{ alert.received_at or alert.alert_timestamp or '—' }}</td>
-                        <td class="d-flex align-items-center justify-content-between">
-                            {% if alert.status == 'blocked' %}
-                                <span class="badge bg-danger bg-opacity-25">Blocked</span>
-                            {% elif alert.status == 'updated' %}
-                                <span class="badge bg-info bg-opacity-25">Updated</span>
-                            {% elif alert.status == 'skipped_protected' %}
-                                <span class="badge bg-warning bg-opacity-25">Skipped (Protected)</span>
-                            {% elif alert.status == 'skipped_invalid' %}
-                                <span class="badge bg-secondary bg-opacity-25">Skipped (Invalid)</span>
-                            {% else %}
-                                <span class="badge bg-secondary bg-opacity-25">{{ alert.status }}</span>
-                            {% endif %}
-                            <i class="bi bi-chevron-right expand-icon ms-2"></i>
-                        </td>
-                    </tr>
-                    <tr class="alert-detail-row" id="alert-detail-{{ loop.index }}" style="display:none;">
-                        <td colspan="5">
-                            <div class="alert-detail-panel" data-raw='{{ alert.raw_payload | default("{}") | e }}'>
-                                <div class="detail-grid" id="alert-grid-{{ loop.index }}"></div>
-                            </div>
-                        </td>
-                    </tr>
-                    {% else %}
-                    <tr>
-                        <td colspan="5" class="text-center text-muted py-4">
-                            <i class="bi bi-exclamation-triangle d-block mb-2" style="font-size:2rem;opacity:0.3"></i>
-                            No alerts recorded{% if search %} matching "{{ search }}"{% endif %}.
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-
-        <!-- Pagination -->
-        {% if alerts_pages > 1 %}
-        <nav aria-label="Alert history pagination" class="mt-3">
-            <ul class="pagination pagination-sm justify-content-center mb-0">
-                <li class="page-item {% if alerts_page <= 1 %}disabled{% endif %}">
-                    <a class="page-link" href="{{ url_for('honeypot.index', page=alerts_page - 1, search=search) }}">
-                        <i class="bi bi-chevron-left"></i>
-                    </a>
-                </li>
-                {% for p in range(1, alerts_pages + 1) %}
-                    {% if p == alerts_page %}
-                    <li class="page-item active"><span class="page-link">{{ p }}</span></li>
-                    {% elif p <= 3 or p > alerts_pages - 2 or (p >= alerts_page - 1 and p <= alerts_page + 1) %}
-                    <li class="page-item">
-                        <a class="page-link" href="{{ url_for('honeypot.index', page=p, search=search) }}">{{ p }}</a>
-                    </li>
-                    {% elif p == 4 or p == alerts_pages - 2 %}
-                    <li class="page-item disabled"><span class="page-link">…</span></li>
-                    {% endif %}
-                {% endfor %}
-                <li class="page-item {% if alerts_page >= alerts_pages %}disabled{% endif %}">
-                    <a class="page-link" href="{{ url_for('honeypot.index', page=alerts_page + 1, search=search) }}">
-                        <i class="bi bi-chevron-right"></i>
-                    </a>
-                </li>
-            </ul>
-        </nav>
-        {% endif %}
+        <div id="hp-alert-list"></div>
     </div>
 </div>
 
@@ -394,59 +295,9 @@
 <div class="card honeypot-card mb-4">
     <div class="card-header d-flex justify-content-between align-items-center">
         <h5 class="mb-0"><i class="bi bi-slash-circle me-2"></i>Blocked IPs</h5>
-        <span class="text-muted small">{{ blocked_ips | length }} IP{{ 's' if blocked_ips | length != 1 else '' }} blocked</span>
+        <span class="text-muted small" id="hp-blocked-total"></span>
     </div>
-    <div class="card-body p-0">
-        <div class="table-responsive">
-            <table class="table table-hover mb-0">
-                <thead>
-                    <tr>
-                        <th>IP Address</th>
-                        <th>Instance</th>
-                        <th>Service</th>
-                        <th>Blocked At</th>
-                        <th>Threat Indicators</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for entry in blocked_ips %}
-                    <tr>
-                        <td><code>{{ entry.ip_address }}</code></td>
-                        <td>{{ entry.instance_name or '—' }}</td>
-                        <td><span class="badge bg-secondary bg-opacity-50">{{ entry.service_name or '—' }}</span></td>
-                        <td class="small text-muted">{{ entry.blocked_at or '—' }}</td>
-                        <td>
-                            {% if entry.lateral_movement %}
-                                <span class="badge bg-warning bg-opacity-25 me-1"><i class="bi bi-arrow-left-right me-1"></i>Lateral Movement</span>
-                            {% endif %}
-                            {% if entry.port_scanner %}
-                                <span class="badge bg-info bg-opacity-25"><i class="bi bi-broadcast me-1"></i>Port Scanner</span>
-                            {% endif %}
-                            {% if not entry.lateral_movement and not entry.port_scanner %}
-                                <span class="text-muted">—</span>
-                            {% endif %}
-                        </td>
-                        <td>
-                            <form method="POST" action="{{ url_for('honeypot.unblock_ip', ip_address=entry.ip_address) }}" class="d-inline" onsubmit="return confirm('Unblock {{ entry.ip_address }}? This will remove it from the blocklist.')">
-                                <button type="submit" class="btn btn-sm btn-outline-warning" title="Unblock IP">
-                                    <i class="bi bi-unlock me-1"></i>Unblock
-                                </button>
-                            </form>
-                        </td>
-                    </tr>
-                    {% else %}
-                    <tr>
-                        <td colspan="6" class="text-center text-muted py-4">
-                            <i class="bi bi-slash-circle d-block mb-2" style="font-size:2rem;opacity:0.3"></i>
-                            No IPs blocked by honeypot detections.
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-    </div>
+    <div class="card-body" id="hp-blocked-list"></div>
 </div>
 
 <!-- Settings -->
@@ -652,32 +503,98 @@
     }
 })();
 
-// Alert detail expand/collapse
-function toggleAlertDetail(detailId, clickedRow) {
-    var detailRow = document.getElementById(detailId);
-    if (!detailRow) return;
-
-    var isVisible = detailRow.style.display !== 'none';
-    if (isVisible) {
-        detailRow.style.display = 'none';
-        clickedRow.classList.remove('expanded');
-    } else {
-        detailRow.style.display = '';
-        clickedRow.classList.add('expanded');
-        // Populate detail grid on first open
-        var panel = detailRow.querySelector('.alert-detail-panel');
-        var grid = detailRow.querySelector('[id^="alert-grid-"]');
-        if (grid && !grid.dataset.loaded) {
-            grid.dataset.loaded = '1';
-            var rawStr = panel.dataset.raw || '{}';
-            var payload = {};
-            try { payload = JSON.parse(rawStr); } catch(e) {}
-            renderAlertDetail(grid, payload);
-        }
-    }
-}
-
 {% include '_alert_detail.js' %}
+
+(function() {
+    var SERVICE_COLOURS = {ssh: 'bg-danger bg-opacity-50', ftp: 'bg-warning bg-opacity-50 text-dark',
+        telnet: 'bg-warning bg-opacity-50 text-dark', http: 'bg-info bg-opacity-50', httpproxy: 'bg-info bg-opacity-50',
+        portscan: 'bg-danger bg-opacity-75', smb: 'bg-primary bg-opacity-50', rdp: 'bg-primary bg-opacity-50',
+        vnc: 'bg-primary bg-opacity-50', mysql: 'bg-success bg-opacity-50', mssql: 'bg-success bg-opacity-50',
+        redis: 'bg-success bg-opacity-50', unknown: 'bg-secondary bg-opacity-25'};
+    var STATUS = {blocked: ['Blocked', 'bg-danger'], updated: ['Updated', 'bg-info'],
+        skipped_protected: ['Skipped (Protected)', 'bg-warning'], skipped_invalid: ['Skipped (Invalid)', 'bg-secondary']};
+    var search = {{ search | tojson }};
+
+    function node(tag, className, content) {
+        var element = document.createElement(tag);
+        element.className = className || '';
+        if (content !== undefined) element.textContent = content;
+        return element;
+    }
+    function group(children) {
+        var element = node('div', 'd-flex flex-wrap gap-1 align-items-center');
+        element.append.apply(element, children);
+        return element;
+    }
+    function plural(count, word) { return count + ' ' + word + (count === 1 ? '' : 's'); }
+
+    ui.list(document.getElementById('hp-alert-list'), {
+        url: "{{ url_for('dashboard.api_honeypot_alerts') }}" + (search ? '?search=' + encodeURIComponent(search) : ''),
+        empty: search ? 'No alerts recorded matching "' + search + '".' : 'No alerts recorded.',
+        sort: '-time',
+        columns: [
+            {label: 'Attacker IP', sort: 'ip', render: function(a) { return node('code', '', a.attacker_ip); }},
+            {label: 'Service', sort: 'service', render: function(a) {
+                return node('span', 'badge ' + (SERVICE_COLOURS[a.service_name] || 'bg-secondary bg-opacity-50'), a.service_name);
+            }},
+            {label: 'Instance', sort: 'instance', render: function(a) { return a.instance_name || '—'; }},
+            {label: 'Timestamp', sort: 'time', className: 'small text-muted', render: function(a) { return a.received_at || a.alert_timestamp || '—'; }},
+            {label: 'Status', sort: 'status', render: function(a) {
+                var status = STATUS[a.status] || [a.status, 'bg-secondary'];
+                var chevron = node('i', 'bi bi-chevron-right expand-icon ms-auto');
+                return group([node('span', 'badge ' + status[1] + ' bg-opacity-25', status[0]), chevron]);
+            }}
+        ],
+        expand: {
+            id: function(a) { return a.id; },
+            render: function(a, grid) {
+                var payload = {};
+                try { payload = JSON.parse(a.raw_payload || '{}'); } catch (e) {}
+                grid.parentNode.classList.add('alert-detail-panel');
+                renderAlertDetail(grid, payload);
+            }
+        },
+        onData: function(data) {
+            document.getElementById('hp-alert-total').textContent = plural(data.total, 'alert') + ' total';
+        }
+    });
+
+    ui.list(document.getElementById('hp-blocked-list'), {
+        url: "{{ url_for('dashboard.api_honeypot_blocked') }}",
+        search: 'Search IP, honeypot or service',
+        empty: 'No IPs blocked by honeypot detections.',
+        sort: '-blocked_at',
+        columns: [
+            {label: 'IP Address', sort: 'ip', render: function(e) { return node('code', '', e.ip_address); }},
+            {label: 'Instance', render: function(e) { return e.honeypots.join(', ') || '—'; }},
+            {label: 'Service', render: function(e) {
+                return group(e.services.map(function(s) { return node('span', 'badge bg-secondary bg-opacity-50', s); }));
+            }},
+            {label: 'Blocked At', sort: 'blocked_at', className: 'small text-muted', render: function(e) { return e.blocked_at || '—'; }},
+            {label: 'Threat Indicators', render: function(e) {
+                var flags = [];
+                if (e.lateral_movement) flags.push(node('span', 'badge bg-warning bg-opacity-25', 'Lateral Movement'));
+                if (e.port_scanner) flags.push(node('span', 'badge bg-info bg-opacity-25', 'Port Scanner'));
+                return flags.length ? group(flags) : node('span', 'text-muted', '—');
+            }},
+            {label: 'Actions', render: function(e) {
+                var form = node('form', 'd-inline');
+                form.method = 'POST';
+                form.action = "{{ url_for('honeypot.unblock_ip', ip_address='IP') }}".replace(/IP$/, function() { return e.ip_address; });
+                form.setAttribute('data-confirm', 'Unblock ' + e.ip_address + '? This will remove it from the blocklist.');
+                var button = node('button', 'btn btn-sm btn-outline-warning');
+                button.type = 'submit';
+                button.title = 'Unblock IP';
+                button.append(node('i', 'bi bi-unlock me-1'), 'Unblock');
+                form.append(button);
+                return form;
+            }}
+        ],
+        onData: function(data) {
+            document.getElementById('hp-blocked-total').textContent = plural(data.blocked_total, 'IP') + ' blocked';
+        }
+    });
+})();
 
 // SIEM Test Connection handlers
 function testElasticsearch() {

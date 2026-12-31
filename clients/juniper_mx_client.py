@@ -8,19 +8,24 @@ Junos requires entering ``cli`` from the shell, then ``configure`` to
 enter configuration mode. All changes must be followed by a ``commit``.
 """
 
+import ipaddress
 import logging
+import re
 import time
 
 import paramiko
 
+from clients import junos_cli
 from clients.net_security import apply_host_key_policy
+from clients.ssh_errors import bulk_error, device_error, probe_session
 
-from clients.base_client import BaseDeviceClient
+from clients.base_client import BaseDeviceClient, ProbeResult
+from clients.errors import DeviceError
 
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 200
-MAX_PREFIX_LIST_ENTRIES = 200000
+MAX_PREFIX_LIST_ENTRIES = 85325
 COMMAND_DELAY = 0.5
 READ_TIMEOUT = 10
 COMMIT_TIMEOUT = 60
@@ -48,7 +53,7 @@ class JuniperMxClient(BaseDeviceClient):
     address objects.
 
     When the number of entries in a single prefix-list exceeds
-    ``MAX_PREFIX_LIST_ENTRIES`` (200,000), entries are split across
+    ``MAX_PREFIX_LIST_ENTRIES`` (85,325), entries are split across
     multiple prefix-lists with numeric suffixes.
     """
 
@@ -100,7 +105,7 @@ class JuniperMxClient(BaseDeviceClient):
         """
         if "/" in ip_str:
             return ip_str
-        return f"{ip_str}/32"
+        return f"{ip_str}/{128 if ':' in ip_str else 32}"
 
     # ------------------------------------------------------------------
     # SSH / shell helpers
@@ -114,7 +119,7 @@ class JuniperMxClient(BaseDeviceClient):
             Tuple of (paramiko.SSHClient, paramiko.Channel).
 
         Raises:
-            JuniperMxError: If the SSH connection fails.
+            DeviceError: If the session cannot be opened.
         """
         client = paramiko.SSHClient()
         apply_host_key_policy(client, self.verify_identity, self.legacy_ssh)
@@ -129,18 +134,24 @@ class JuniperMxClient(BaseDeviceClient):
                 allow_agent=False,
             )
         except Exception as e:
-            raise JuniperMxError(
-                f"SSH connection to {self.host}:{self.port} failed: {e}"
-            ) from e
+            client.close()
+            raise device_error(
+                e, f"SSH connection to {self.host}:{self.port} failed",
+                connecting=True) from e
 
-        shell = client.invoke_shell()
-        shell.settimeout(READ_TIMEOUT)
-        # Wait for initial prompt
-        self._read_until_prompt(shell)
-        # Enter CLI mode (in case we land in a shell)
-        self._send_command(shell, "cli")
-        # Enter configuration mode
-        self._send_command(shell, "configure")
+        try:
+            shell = client.invoke_shell()
+            shell.settimeout(READ_TIMEOUT)
+            # Wait for initial prompt
+            self._read_until_prompt(shell)
+            # Enter CLI mode (in case we land in a shell)
+            self._send_command(shell, "cli")
+            # Enter configuration mode
+            junos_cli.open_config(shell, READ_TIMEOUT)
+        except Exception as e:
+            client.close()
+            raise device_error(e, f"Juniper MX session setup failed on {self.host}") from e
+
         return client, shell
 
     def _read_until_prompt(self, shell, timeout: float = READ_TIMEOUT) -> str:
@@ -165,6 +176,8 @@ class JuniperMxClient(BaseDeviceClient):
                 if (stripped.endswith(">") or stripped.endswith("#")
                         or stripped.endswith("%")):
                     break
+            elif shell.closed:
+                raise EOFError("connection closed by the device")
             else:
                 time.sleep(0.1)
         return output
@@ -186,28 +199,16 @@ class JuniperMxClient(BaseDeviceClient):
         output = self._read_until_prompt(shell, timeout=timeout)
         return output
 
-    def _commit(self, shell) -> str:
-        """Issue a ``commit`` command on the Juniper MX.
-
-        Uses a longer timeout since commits can take time.
-
-        Args:
-            shell: Paramiko channel in configuration mode.
-
-        Returns:
-            Commit command output.
+    def _commit(self, shell) -> None:
+        """Commit, which counts only if the device says it completed.
 
         Raises:
-            JuniperMxError: If the commit fails.
+            JuniperMxError: If the commit is not confirmed.
         """
-        output = self._send_command(shell, "commit", timeout=COMMIT_TIMEOUT)
-        lower = output.lower()
-        if "error" in lower or "failed" in lower:
-            raise JuniperMxError(
-                f"Commit failed on {self.host}: {output.strip()}"
-            )
+        error = junos_cli.commit(shell, COMMIT_TIMEOUT)
+        if error:
+            raise JuniperMxError(f"Commit failed on {self.host}: {error}")
         logger.info("Commit successful on %s", self.host)
-        return output
 
     # ------------------------------------------------------------------
     # Group splitting helpers
@@ -229,6 +230,41 @@ class JuniperMxClient(BaseDeviceClient):
         if index == 0:
             return self.address_group_name
         return f"{self.address_group_name}_{index + 1}"
+
+    @staticmethod
+    def _entry_key(cidr: str) -> str:
+        """One spelling per address, for comparing with the device's entries."""
+        try:
+            return ipaddress.ip_interface(cidr).with_prefixlen
+        except ValueError:
+            return cidr
+
+    def _current_lists(self, shell) -> dict:
+        """Read the prefix-list and its splits from the device.
+
+        Returns:
+            ``{list name: {entry key: entry as the device writes it}}``.
+
+        Raises:
+            DeviceError: If the read fails or cannot be parsed.
+        """
+        output = junos_cli.show(
+            shell, "show policy-options | display set | match prefix-list",
+            COMMIT_TIMEOUT)
+        entry = re.compile(
+            r"set policy-options prefix-list "
+            rf"({re.escape(self.address_group_name)}(?:_\d+)?) ([0-9A-Fa-f:.]+/\d+)")
+        lists: dict = {}
+        for line in map(str.strip, output.splitlines()):
+            if line and not line.startswith(
+                    ("set ", "deactivate ", "activate ", "protect ", "warning:")):
+                raise DeviceError(
+                    "rejected", f"Cannot read the prefix-lists on {self.host}: {line[:200]}")
+            found = entry.fullmatch(line)
+            if found:
+                name, cidr = found.groups()
+                lists.setdefault(name, {})[self._entry_key(cidr)] = cidr
+        return lists
 
     # ------------------------------------------------------------------
     # add_rules_bulk
@@ -260,48 +296,36 @@ class JuniperMxClient(BaseDeviceClient):
         try:
             client, shell = self._get_ssh_shell()
             try:
+                lists = (self._current_lists(shell)
+                         if self.block_method == "address_group" else {})
+                routes = (junos_cli.static_routes(shell, COMMIT_TIMEOUT)
+                          if self.block_method == "null_route" else {})
                 for i in range(0, len(ip_addresses), BATCH_SIZE):
                     batch = ip_addresses[i:i + BATCH_SIZE]
                     batch_success: list = []
-                    try:
-                        if self.block_method == "address_group":
-                            self._add_batch_address_group(
-                                shell, batch, batch_success, results,
-                            )
-                        else:
-                            self._add_batch_null_route(
-                                shell, batch, batch_success, results,
-                            )
+                    if self.block_method == "address_group":
+                        self._add_batch_address_group(
+                            shell, batch, batch_success, results, lists,
+                        )
+                    else:
+                        self._add_batch_null_route(
+                            shell, batch, batch_success, results, routes,
+                        )
 
-                        # Commit after each batch
-                        if batch_success:
-                            try:
-                                self._commit(shell)
-                                results["success"].extend(batch_success)
-                            except JuniperMxError as ce:
-                                for ip in batch_success:
-                                    results["failed"].append(
-                                        {"ip": ip, "error": str(ce)}
-                                    )
-                    except Exception as e:
-                        for ip in batch:
-                            if (ip not in results["success"]
-                                    and ip not in [f["ip"] for f in results["failed"]]
-                                    and ip not in results["skipped"]):
+                    # Commit after each batch
+                    if batch_success:
+                        try:
+                            self._commit(shell)
+                            results["success"].extend(batch_success)
+                        except JuniperMxError as ce:
+                            for ip in batch_success:
                                 results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
+                                    {"ip": ip, "error": str(ce)}
                                 )
             finally:
                 client.close()
         except Exception as e:
-            processed = (
-                set(results["success"])
-                | {f["ip"] for f in results["failed"]}
-                | set(results["skipped"])
-            )
-            for ip in ip_addresses:
-                if ip not in processed:
-                    results["failed"].append({"ip": ip, "error": str(e)})
+            raise bulk_error(e, f"Juniper MX add failed on {self.host}", results) from e
 
         added = len(results["success"])
         failed = len(results["failed"])
@@ -313,60 +337,34 @@ class JuniperMxClient(BaseDeviceClient):
 
     def _add_batch_address_group(self, shell, batch: list,
                                   batch_success: list,
-                                  results: dict) -> None:
-        """Process a batch of IPs in address_group mode.
+                                  results: dict, lists: dict) -> None:
+        """Stage a prefix-list entry for each IP.
 
-        Creates prefix-list entries directly — no separate address
-        objects needed (unlike SRX address-set mode).  Splits across
-        multiple prefix-lists when the limit is exceeded.
+        An IP already on the device stays in its list. A new one goes to the
+        first list with room, counting the entries already there.
         """
-        current_total = len(results["success"]) + len(batch_success)
-
+        items = []
+        index = 0
         for ip in batch:
-            try:
-                cidr = self._ip_to_cidr(ip)
-
-                # Determine which prefix-list to use (group splitting)
-                list_index = current_total // MAX_PREFIX_LIST_ENTRIES
-                list_name = self._prefix_list_name(list_index)
-
-                # Add entry to prefix-list
-                cmd = (
-                    f"set policy-options prefix-list {list_name} {cidr}"
-                )
-                output = self._send_command(shell, cmd)
-                if "error" in output.lower() or "invalid" in output.lower():
-                    results["failed"].append(
-                        {"ip": ip, "error": output.strip()}
-                    )
-                else:
-                    batch_success.append(ip)
-                    current_total += 1
-            except Exception as e:
-                results["failed"].append({"ip": ip, "error": str(e)})
+            cidr = self._ip_to_cidr(ip)
+            key = self._entry_key(cidr)
+            name = next((n for n, entries in lists.items() if key in entries), None)
+            if name is None:
+                while len(lists.get(self._prefix_list_name(index), ())) >= MAX_PREFIX_LIST_ENTRIES:
+                    index += 1
+                name = self._prefix_list_name(index)
+                lists.setdefault(name, {})[key] = cidr
+            items.append((ip, [f"set policy-options prefix-list {name} {cidr}"]))
+        junos_cli.sort_additions(
+            junos_cli.run_each(shell, items, READ_TIMEOUT), batch_success, results)
 
     def _add_batch_null_route(self, shell, batch: list,
                                batch_success: list,
-                               results: dict) -> None:
-        """Process a batch of IPs in null_route mode.
-
-        Creates static routes to ``discard`` for each IP.
-        """
-        for ip in batch:
-            try:
-                cidr = self._ip_to_cidr(ip)
-                cmd = (
-                    f"set routing-options static route {cidr} discard"
-                )
-                output = self._send_command(shell, cmd)
-                if "error" in output.lower() or "invalid" in output.lower():
-                    results["failed"].append(
-                        {"ip": ip, "error": output.strip()}
-                    )
-                else:
-                    batch_success.append(ip)
-            except Exception as e:
-                results["failed"].append({"ip": ip, "error": str(e)})
+                               results: dict, routes: dict) -> None:
+        """Stage a tagged ``discard`` route for each IP."""
+        junos_cli.add_discard_routes(
+            shell, [(ip, self._ip_to_cidr(ip)) for ip in batch], routes,
+            READ_TIMEOUT, batch_success, results)
 
     # ------------------------------------------------------------------
     # remove_rules_bulk
@@ -394,48 +392,38 @@ class JuniperMxClient(BaseDeviceClient):
         try:
             client, shell = self._get_ssh_shell()
             try:
+                lists = (self._current_lists(shell)
+                         if self.block_method == "address_group" else {})
+                routes = (junos_cli.static_routes(shell, COMMIT_TIMEOUT)
+                          if self.block_method == "null_route" else {})
                 for i in range(0, len(ip_addresses), BATCH_SIZE):
                     batch = ip_addresses[i:i + BATCH_SIZE]
                     batch_success: list = []
-                    try:
-                        if self.block_method == "address_group":
-                            self._remove_batch_address_group(
-                                shell, batch, batch_success, results,
-                            )
-                        else:
-                            self._remove_batch_null_route(
-                                shell, batch, batch_success, results,
-                            )
+                    absent: list = []
+                    if self.block_method == "address_group":
+                        self._remove_batch_address_group(
+                            shell, batch, batch_success, absent, results, lists,
+                        )
+                    else:
+                        self._remove_batch_null_route(
+                            shell, batch, batch_success, absent, results, routes,
+                        )
 
-                        # Commit after each batch
-                        if batch_success:
-                            try:
-                                self._commit(shell)
-                                results["success"].extend(batch_success)
-                            except JuniperMxError as ce:
-                                for ip in batch_success:
-                                    results["failed"].append(
-                                        {"ip": ip, "error": str(ce)}
-                                    )
-                    except Exception as e:
-                        for ip in batch:
-                            if (ip not in results["success"]
-                                    and ip not in [f["ip"] for f in results["failed"]]
-                                    and ip not in results["skipped"]):
+                    # Commit after each batch
+                    if batch_success or absent:
+                        try:
+                            self._commit(shell)
+                            results["success"].extend(batch_success)
+                            results["skipped"].extend(absent)
+                        except JuniperMxError as ce:
+                            for ip in batch_success + absent:
                                 results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
+                                    {"ip": ip, "error": str(ce)}
                                 )
             finally:
                 client.close()
         except Exception as e:
-            processed = (
-                set(results["success"])
-                | {f["ip"] for f in results["failed"]}
-                | set(results["skipped"])
-            )
-            for ip in ip_addresses:
-                if ip not in processed:
-                    results["failed"].append({"ip": ip, "error": str(e)})
+            raise bulk_error(e, f"Juniper MX remove failed on {self.host}", results) from e
 
         removed = len(results["success"])
         failed = len(results["failed"])
@@ -446,75 +434,61 @@ class JuniperMxClient(BaseDeviceClient):
         return results
 
     def _remove_batch_address_group(self, shell, batch: list,
-                                     batch_success: list,
-                                     results: dict) -> None:
-        """Process a batch of IP removals in address_group mode.
-
-        Removes each IP from all possible prefix-lists (base name and
-        numbered suffixes).  Missing entries are treated as skipped.
-        """
+                                     batch_success: list, absent: list,
+                                     results: dict, lists: dict) -> None:
+        """Stage the removal of each IP from every split list that holds it."""
+        items = []
         for ip in batch:
-            try:
-                cidr = self._ip_to_cidr(ip)
-                found = False
-
-                # Try to remove from the base prefix-list and numbered
-                # variants.  Junos silently accepts deletes of
-                # non-existent members, so we attempt the base name and
-                # a few numbered suffixes.
-                for idx in range(10):
-                    list_name = self._prefix_list_name(idx)
-                    cmd = (
-                        f"delete policy-options prefix-list"
-                        f" {list_name} {cidr}"
-                    )
-                    output = self._send_command(shell, cmd)
-                    lower = output.lower()
-                    if "error" in lower and "not found" not in lower:
-                        results["failed"].append(
-                            {"ip": ip, "error": output.strip()}
-                        )
-                        found = True
-                        break
-                    elif "not found" not in lower and "warning" not in lower:
-                        found = True
-
-                if not found:
-                    results["skipped"].append(ip)
-                elif ip not in [f["ip"] for f in results["failed"]]:
-                    batch_success.append(ip)
-            except Exception as e:
-                results["failed"].append({"ip": ip, "error": str(e)})
+            key = self._entry_key(self._ip_to_cidr(ip))
+            items.append((ip, [
+                f"delete policy-options prefix-list {name} {entries.pop(key)}"
+                for name, entries in lists.items() if key in entries]))
+        junos_cli.sort_removals(
+            junos_cli.run_each(shell, items, READ_TIMEOUT),
+            batch_success, absent, results)
 
     def _remove_batch_null_route(self, shell, batch: list,
-                                  batch_success: list,
-                                  results: dict) -> None:
-        """Process a batch of IP removals in null_route mode.
-
-        Deletes static routes.  Missing routes are treated as skipped.
-        """
-        for ip in batch:
-            try:
-                cidr = self._ip_to_cidr(ip)
-                cmd = (
-                    f"delete routing-options static route {cidr}"
-                )
-                output = self._send_command(shell, cmd)
-                lower = output.lower()
-                if "error" in lower and "not found" not in lower:
-                    results["failed"].append(
-                        {"ip": ip, "error": output.strip()}
-                    )
-                elif "not found" in lower or "warning" in lower:
-                    results["skipped"].append(ip)
-                else:
-                    batch_success.append(ip)
-            except Exception as e:
-                results["failed"].append({"ip": ip, "error": str(e)})
+                                  batch_success: list, absent: list,
+                                  results: dict, routes: dict) -> None:
+        """Stage the removal of each IP's static route."""
+        junos_cli.remove_discard_routes(
+            shell, [(ip, self._ip_to_cidr(ip)) for ip in batch], routes,
+            READ_TIMEOUT, batch_success, absent, results)
 
     # ------------------------------------------------------------------
     # check_health
     # ------------------------------------------------------------------
+
+    def probe(self) -> ProbeResult:
+        """Log in and say why that failed, if it did."""
+        return probe_session(self._show_version, f"Health check failed on {self.host}")
+
+    def _show_version(self) -> None:
+        ssh_client = paramiko.SSHClient()
+        apply_host_key_policy(ssh_client, self.verify_identity, self.legacy_ssh)
+        try:
+            try:
+                ssh_client.connect(
+                    hostname=self.host,
+                    port=self.port,
+                    username=self.username,
+                    password=self.password,
+                    timeout=10,
+                    look_for_keys=False,
+                    allow_agent=False,
+                )
+            except Exception as e:
+                raise device_error(
+                    e, f"SSH connection to {self.host}:{self.port} failed",
+                    connecting=True) from e
+            shell = ssh_client.invoke_shell()
+            shell.settimeout(READ_TIMEOUT)
+            self._read_until_prompt(shell)
+            self._send_command(shell, "cli")
+            if not self._send_command(shell, "show version").strip():
+                raise DeviceError("timeout", f"No reply from {self.host}")
+        finally:
+            ssh_client.close()
 
     def check_health(self) -> bool:
         """Verify SSH connectivity to the Juniper MX.
@@ -525,39 +499,36 @@ class JuniperMxClient(BaseDeviceClient):
         Returns:
             True if the device responds, False otherwise.
         """
-        try:
-            ssh_client = paramiko.SSHClient()
-            apply_host_key_policy(ssh_client, self.verify_identity, self.legacy_ssh)
-            ssh_client.connect(
-                hostname=self.host,
-                port=self.port,
-                username=self.username,
-                password=self.password,
-                timeout=10,
-                look_for_keys=False,
-                allow_agent=False,
-            )
-            shell = ssh_client.invoke_shell()
-            shell.settimeout(READ_TIMEOUT)
-            self._read_until_prompt(shell)
-            self._send_command(shell, "cli")
-            output = self._send_command(shell, "show version")
-            ssh_client.close()
-            # If we got any output back, the device is healthy
-            return len(output.strip()) > 0
-        except Exception:
-            return False
+        return self.probe().kind is None
 
     # ------------------------------------------------------------------
     # cleanup
     # ------------------------------------------------------------------
+
+    def object_exists(self) -> bool:
+        """True if the prefix-list or one of its splits has entries."""
+        client, shell = self._get_ssh_shell()
+        try:
+            return bool(self._current_lists(shell))
+        finally:
+            client.close()
+
+    def remove_object(self) -> None:
+        """Delete the prefix-list and its splits."""
+        client, shell = self._get_ssh_shell()
+        try:
+            self._cleanup_address_group(shell)
+            self._commit(shell)
+        finally:
+            client.close()
 
     def cleanup(self) -> bool:
         """Remove all SOC-managed entries and commit.
 
         In ``address_group`` mode, deletes all managed prefix-lists.
 
-        In ``null_route`` mode, deletes all managed static routes.
+        In ``null_route`` mode, deletes the static routes tagged as the
+        application's.
 
         Returns:
             True if cleanup succeeded, False otherwise.
@@ -587,51 +558,14 @@ class JuniperMxClient(BaseDeviceClient):
             return False
 
     def _cleanup_address_group(self, shell) -> None:
-        """Delete all managed prefix-lists.
-
-        Lists prefix-lists under policy-options and deletes any that
-        match the configured address_group_name (base and numbered
-        suffixes).
-        """
-        output = self._send_command(
-            shell,
-            "show policy-options prefix-list",
-        )
-        for line in output.splitlines():
-            stripped = line.strip()
-            # Look for prefix-list names that match our pattern
-            if self.address_group_name in stripped:
-                tokens = stripped.split()
-                for token in tokens:
-                    if token.startswith(self.address_group_name):
-                        list_name = token.rstrip("{;}")
-                        self._send_command(
-                            shell,
-                            f"delete policy-options prefix-list"
-                            f" {list_name}",
-                        )
-                        break
+        """Delete the prefix-list and every split of it found on the device."""
+        junos_cli.configure(shell, [
+            f"delete policy-options prefix-list {name}"
+            for name in self._current_lists(shell)], READ_TIMEOUT)
 
     def _cleanup_null_route(self, shell) -> None:
-        """Delete all SOC-managed static routes.
+        """Delete the static routes tagged as the application's.
 
-        Identifies managed routes by listing static routes and looking
-        for entries that correspond to IPs we would have created
-        (routes to ``discard``).
+        Untagged ``discard`` routes are left in place and logged.
         """
-        output = self._send_command(
-            shell, "show routing-options static",
-        )
-        for line in output.splitlines():
-            stripped = line.strip()
-            # Look for route lines containing 'discard'
-            if "discard" in stripped.lower():
-                tokens = stripped.split()
-                for j, token in enumerate(tokens):
-                    if token == "route" and j + 1 < len(tokens):
-                        route = tokens[j + 1].rstrip(";")
-                        self._send_command(
-                            shell,
-                            f"delete routing-options static route {route}",
-                        )
-                        break
+        junos_cli.delete_owned_routes(shell, COMMIT_TIMEOUT, READ_TIMEOUT)

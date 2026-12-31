@@ -1,0 +1,56 @@
+/* Shared Web UI styles. Colours and fonts come from Bootstrap and base.html. */
+
+/* Dialog and toast text: keep line breaks, wrap long values such as IP lists. */
+.ui-dialog-message {
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+}
+
+/* The two toast live regions stack their toasts with the usual spacing. */
+.ui-toast-region > .toast + .toast,
+.ui-toast-region + .ui-toast-region > .toast:first-child {
+    margin-top: var(--bs-toast-spacing, 0.75rem);
+}
+
+/* Long device names wrap in status badges, so a table keeps its last column in view. */
+.ui-status .badge { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+
+/* Lets text-truncate work inside a flex row: long device names stay in their card. */
+.min-width-0 { min-width: 0; }
+
+/* Hierarchy: page title, then card titles, then column headings. */
+.page-title { font-size: 1.75rem; font-weight: 600; margin-bottom: 1rem; }
+.card-header { padding: 0.875rem 1.25rem; }
+.card-body { padding: 1.25rem; }
+.card-header h5 { font-size: 1.1rem; font-weight: 600; }
+.table > thead th { font-size: 0.8rem; font-weight: 600; color: var(--bs-secondary-color); white-space: nowrap; }
+.table > :not(caption) > * > * { padding: 0.625rem 0.75rem; }
+/* Empty and loading rows of ui.list. */
+.table > tbody > tr > td.ui-state { padding: 2.5rem 1rem; }
+.ui-state-icon { display: block; font-size: 2rem; opacity: 0.4; margin-bottom: 0.5rem; }
+/* ui.list rows that open a detail row. */
+.alert-row { cursor: pointer; }
+
+/*
+ * Entrance_Animation. app.js adds the class on first load and tab show, and
+ * removes it when the animation ends. The fill is `backwards` so that nothing
+ * keeps a transform afterwards, which would trap fixed children and modals.
+ */
+@keyframes fadeInUp {
+    from { opacity: 0; transform: translateY(20px); }
+    to   { opacity: 1; transform: translateY(0); }
+}
+.fade-in-up {
+    animation: fadeInUp 0.4s ease backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-delay: 0s !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
+    /* !important: the hover rules in the templates load after this file. */
+    .card:hover { transform: none !important; }
+}

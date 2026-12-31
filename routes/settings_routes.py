@@ -9,10 +9,13 @@ from flask import Blueprint, flash, jsonify, redirect, render_template, request,
 from auth import login_required
 from config import Config
 from database import get_db
+from services import device_records, lockout, object_names, object_rename
 from services.blocklist_service import BlocklistService
 from services.device_manager import DeviceManager
+from services.push_orchestrator import device_lock
 from services.rules_engine import RulesEngine
 from services.server_address import normalize_server_url
+from services.settings import SETTINGS, clamp, validate_settings
 from services.status_monitor import StatusMonitor
 from clients.pfsense_client import PfSenseClient
 
@@ -20,7 +23,6 @@ logger = logging.getLogger(__name__)
 
 settings_bp = Blueprint("settings", __name__)
 
-ALIAS_NAME = "soc_blocklist"
 
 
 @settings_bp.route("/settings")
@@ -36,85 +38,54 @@ def index():
         logger.error("Error fetching devices: %s", e)
         devices = []
 
-    defaults = {
-        "monitor_interval": 300,
-        "default_block_method": "null_route",
-        "protected_ranges": "",
-        "concurrency_limit": 10,
-        "max_retry_attempts": 3,
-        "retry_backoff_base": 30,
-        "reconciliation_interval": 900,
-        "audit_retention_days": 90,
-    }
-
     try:
         with get_db(db_path) as conn:
-            row = conn.execute(
-                "SELECT monitor_interval, default_block_method, protected_ranges, "
-                "concurrency_limit, max_retry_attempts, retry_backoff_base, "
-                "reconciliation_interval, audit_retention_days, "
-                "verify_tls, verify_ssh_host_key, ssh_legacy_algorithms, honeypot_server_url "
-                "FROM app_settings WHERE id = 1"
-            ).fetchone()
-            settings = dict(row) if row else defaults
+            row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+        settings = dict(row) if row else {}
     except Exception as e:
         logger.error("Error fetching app settings: %s", e)
-        settings = defaults
+        settings = {}
+    settings.update(_engine_values(settings))
 
-    return render_template("settings.html", devices=devices, settings=settings)
+    return render_template("settings.html", devices=devices, settings=settings,
+                           engine_settings=SETTINGS)
+
+
+def _engine_values(row):
+    """The engine settings of *row*, each limited to its range."""
+    return {name: clamp(name, row.get(name)) for name in SETTINGS}
+
+
+def _save_settings(db_path, values):
+    """Write *values*, whose keys are column names fixed by this module."""
+    with get_db(db_path) as conn:
+        conn.execute(
+            f"UPDATE app_settings SET {', '.join(f'{n} = ?' for n in values)} WHERE id = 1",
+            tuple(values.values()),
+        )
 
 
 @settings_bp.route("/settings/update", methods=["POST"])
 @login_required
 def update():
-    """Validate and save app settings (monitor interval and engine config)."""
-    db_path = Config.DATABASE_PATH
-
-    monitor_interval = request.form.get("monitor_interval", "").strip()
-
-    # Validate monitor_interval
-    try:
-        interval_val = int(monitor_interval)
-        if interval_val <= 0:
-            raise ValueError()
-    except (ValueError, TypeError):
-        flash("Monitor interval must be a positive integer.", "error")
+    """Validate and save the engine settings submitted by the Settings page."""
+    values, errors = validate_settings(request.form, from_form=True)
+    # Blank means "leave unchanged". Only new devices get the default.
+    default_name = request.form.get("default_object_name", "").strip()
+    if default_name:
+        error = object_names.validate_default(default_name)
+        if error:
+            errors.append(error.rstrip("."))
+        else:
+            values["default_object_name"] = default_name
+    if errors:
+        values = {}
+        flash(f"Settings not saved: {'; '.join(errors)}.", "error")
         return redirect(url_for("settings.index"))
 
-    # Collect engine config fields from form (optional)
-    ENGINE_FIELDS = {
-        "concurrency_limit": ("must be an integer between 1 and 50", lambda v: 1 <= v <= 50),
-        "max_retry_attempts": ("must be a positive integer", lambda v: v > 0),
-        "retry_backoff_base": ("must be a positive integer", lambda v: v > 0),
-        "reconciliation_interval": ("must be an integer >= 60", lambda v: v >= 60),
-        "audit_retention_days": ("must be a positive integer", lambda v: v > 0),
-    }
-
-    engine_updates = {}
-    for field, (msg, validator) in ENGINE_FIELDS.items():
-        raw = request.form.get(field, "").strip()
-        if raw:
-            try:
-                val = int(raw)
-                if not validator(val):
-                    raise ValueError()
-                engine_updates[field] = val
-            except (ValueError, TypeError):
-                flash(f"{field} {msg}.", "error")
-                return redirect(url_for("settings.index"))
-
     try:
-        set_parts = ["monitor_interval = ?"]
-        values = [interval_val]
-        for field, val in engine_updates.items():
-            set_parts.append(f"{field} = ?")
-            values.append(val)
-
-        with get_db(db_path) as conn:
-            conn.execute(
-                f"UPDATE app_settings SET {', '.join(set_parts)} WHERE id = 1",
-                tuple(values),
-            )
+        if values:
+            _save_settings(Config.DATABASE_PATH, values)
         flash("Settings updated successfully.")
     except Exception as e:
         logger.error("Error saving settings: %s", e)
@@ -163,24 +134,10 @@ def forget_ssh_host_keys():
 @login_required
 def get_engine_config():
     """Return current engine configuration as JSON."""
-    db_path = Config.DATABASE_PATH
     try:
-        with get_db(db_path) as conn:
-            row = conn.execute(
-                "SELECT concurrency_limit, max_retry_attempts, retry_backoff_base, "
-                "reconciliation_interval, audit_retention_days FROM app_settings WHERE id = 1"
-            ).fetchone()
-            if row:
-                config = dict(row)
-            else:
-                config = {
-                    "concurrency_limit": 10,
-                    "max_retry_attempts": 3,
-                    "retry_backoff_base": 30,
-                    "reconciliation_interval": 900,
-                    "audit_retention_days": 90,
-                }
-        return jsonify({"success": True, "config": config})
+        with get_db(Config.DATABASE_PATH) as conn:
+            row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+        return jsonify({"success": True, "config": _engine_values(dict(row) if row else {})})
     except Exception as e:
         logger.error("Error fetching engine config: %s", e)
         return jsonify({"success": False, "message": "Failed to fetch engine configuration."}), 500
@@ -190,29 +147,11 @@ def get_engine_config():
 @login_required
 def update_engine_config():
     """Validate and save engine configuration settings."""
-    db_path = Config.DATABASE_PATH
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "errors": ["Expected a JSON object"]}), 400
 
-    FIELD_RULES = {
-        "concurrency_limit": ("must be an integer between 1 and 50", lambda v: isinstance(v, int) and 1 <= v <= 50),
-        "max_retry_attempts": ("must be an integer greater than 0", lambda v: isinstance(v, int) and v > 0),
-        "retry_backoff_base": ("must be an integer greater than 0", lambda v: isinstance(v, int) and v > 0),
-        "reconciliation_interval": ("must be an integer >= 60", lambda v: isinstance(v, int) and v >= 60),
-        "audit_retention_days": ("must be an integer greater than 0", lambda v: isinstance(v, int) and v > 0),
-    }
-
-    errors = []
-    updates = {}
-
-    for field, (msg, validator) in FIELD_RULES.items():
-        if field in data:
-            value = data[field]
-            # Reject booleans (bool is subclass of int in Python)
-            if isinstance(value, bool) or not validator(value):
-                errors.append(f"{field} {msg}")
-            else:
-                updates[field] = value
-
+    updates, errors = validate_settings(data)
     if errors:
         return jsonify({"success": False, "errors": errors}), 400
 
@@ -220,13 +159,7 @@ def update_engine_config():
         return jsonify({"success": True, "message": "No fields to update."})
 
     try:
-        set_clause = ", ".join(f"{k} = ?" for k in updates)
-        values = list(updates.values())
-        with get_db(db_path) as conn:
-            conn.execute(
-                f"UPDATE app_settings SET {set_clause} WHERE id = 1",
-                values,
-            )
+        _save_settings(Config.DATABASE_PATH, updates)
         return jsonify({"success": True, "message": "Engine configuration updated."})
     except Exception as e:
         logger.error("Error saving engine config: %s", e)
@@ -326,6 +259,19 @@ def remove_protected_range():
         return jsonify({"success": False, "message": "An unexpected error occurred."})
 
 
+def _alias_ips(db_path, device, ips):
+    """The IPs of *ips* to write to the pfSense alias of *device* (Requirement 22)."""
+    lockout.refresh(db_path, device, None)  # pfSense addresses need no login
+    with get_db(db_path) as conn:
+        return lockout.skip_covering(conn, device, ips)[0]
+
+
+def _record_alias_write(db_path, device_id, ips):
+    """Commit device records before *ips* are written to the pfSense alias."""
+    with get_db(db_path) as conn:
+        device_records.add_unconfirmed(conn, device_id, ips, "floating_rule")
+
+
 @settings_bp.route("/settings/floating-rule/<int:device_id>", methods=["POST"])
 @login_required
 def create_floating_rule(device_id):
@@ -356,10 +302,13 @@ def create_floating_rule(device_id):
             host=device["hostname"],
             username=device.get("web_username", ""),
             password=device.get("web_password", ""),
+            alias_name=device.get("group_name"),
         )
         apply_security(client, device)
-        client.ensure_alias_exists(ALIAS_NAME, blocked_ips)
-        client.create_floating_rule(ALIAS_NAME)
+        blocked_ips = _alias_ips(db_path, device, blocked_ips)
+        _record_alias_write(db_path, device_id, blocked_ips)
+        object_rename.write_alias(client, device, blocked_ips)
+        client.create_floating_rule(client.alias_name)
 
         msg = f"Inbound + Outbound floating rules created on {device['hostname']} with {len(blocked_ips)} blocked IP(s)."
         logger.info(msg)
@@ -410,17 +359,7 @@ def refresh_all():
             return jsonify({"success": True, "message": "No devices registered.", "results": []})
 
         # Health check all devices
-        health_results = {}
-        for device in devices:
-            status = monitor.check_device(device)
-            health_results[device["id"]] = status
-            from datetime import datetime, timezone
-            now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-            with get_db(db_path) as conn:
-                conn.execute(
-                    "UPDATE managed_devices SET status = ?, last_checked = ? WHERE id = ?",
-                    (status, now, device["id"]),
-                )
+        health_results = monitor.check_all_devices()
 
         # Queue sync for online devices via operation_queue
         online_devices = [d for d in devices if health_results.get(d["id"]) == "online"]
@@ -462,14 +401,7 @@ def setup_device(device_id):
         steps = []
 
         # Step 1: Test connectivity
-        status = monitor.check_device(device)
-        from datetime import datetime, timezone
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        with get_db(db_path) as conn:
-            conn.execute(
-                "UPDATE managed_devices SET status = ?, last_checked = ? WHERE id = ?",
-                (status, now, device["id"]),
-            )
+        status = monitor.check_and_record(device)
         steps.append({"step": "Connectivity Test", "success": status == "online", "message": f"Device is {status}."})
 
         if status != "online":
@@ -488,10 +420,13 @@ def setup_device(device_id):
                     host=device["hostname"],
                     username=device.get("web_username", ""),
                     password=device.get("web_password", ""),
+                    alias_name=device.get("group_name"),
                 )
                 apply_security(client, device)
-                client.ensure_alias_exists(ALIAS_NAME, blocked_ips)
-                client.create_floating_rule(ALIAS_NAME)
+                blocked_ips = _alias_ips(db_path, device, blocked_ips)
+                _record_alias_write(db_path, device_id, blocked_ips)
+                object_rename.write_alias(client, device, blocked_ips)
+                client.create_floating_rule(client.alias_name)
                 steps.append({"step": "Floating Rules", "success": True, "message": f"Floating rules created with {len(blocked_ips)} IP(s)."})
             except Exception as e:
                 steps.append({"step": "Floating Rules", "success": False, "message": str(e)})
@@ -517,114 +452,180 @@ def setup_device(device_id):
 def switch_block_method(device_id):
     """Switch a pfSense device between floating_rule and null_route block methods.
 
-    Handles cleanup of old method and setup of new method:
-    - floating_rule → null_route: remove floating rules + alias, add null routes
-    - null_route → floating_rule: remove null routes, create alias + floating rules
+    The new method is saved only if every step succeeds. Otherwise the current
+    one is kept and its rules are queued again (Requirements 12.12, 12.13).
+    - floating_rule → null_route: remove floating rules + alias, queue the routes
+    - null_route → floating_rule: create alias + floating rules, remove owned routes
     """
     db_path = Config.DATABASE_PATH
-    device_manager = DeviceManager(db_path=db_path)
-    blocklist_service = BlocklistService(db_path=db_path)
+
+    def refused(message, status):
+        return jsonify({"success": False, "message": message}), status
 
     try:
         logger.info("switch_block_method called for device %s", device_id)
-        devices = device_manager.get_all_devices()
+        devices = DeviceManager(db_path=db_path).get_all_devices()
         device = next((d for d in devices if d["id"] == device_id), None)
         if device is None:
-            return jsonify({"success": False, "message": f"Device {device_id} not found."}), 404
+            return refused(f"Device {device_id} not found.", 404)
 
         if device["device_type"] != "pfsense":
-            return jsonify({"success": False, "message": "Block method switching is only for pfSense devices."}), 400
+            return refused("Block method switching is only for pfSense devices.", 400)
 
         data = request.get_json(silent=True) or {}
         new_method = data.get("new_method", "").strip()
         cleanup_old = data.get("cleanup_old", True)
         if new_method not in ("null_route", "floating_rule"):
-            return jsonify({"success": False, "message": "Invalid block method."}), 400
+            return refused("Invalid block method.", 400)
 
-        old_method = device.get("block_method", "null_route")
-        if old_method == new_method:
-            return jsonify({"success": True, "message": "Block method is already set to " + new_method + "."})
+        # Queued sends wait, and then run under the method in effect
+        lock = device_lock(device_id)
+        if not lock.acquire(timeout=object_rename.LOCK_WAIT):
+            return refused("The device is busy; the block method was not changed. Try again.", 409)
+        try:
+            with get_db(db_path) as conn:
+                row = conn.execute(
+                    "SELECT * FROM managed_devices WHERE id = ?", (device_id,)).fetchone()
+            if row is None:
+                return refused(f"Device {device_id} not found.", 404)
+            device = object_rename.recover(db_path, dict(row))
+            old_method = device.get("block_method") or "null_route"
+            if old_method == new_method:
+                return jsonify({"success": True, "message": "Block method is already set to " + new_method + "."})
+            if device["decommissioning"]:
+                return refused("The device is being removed; the block method was not changed.", 409)
+            if device["pending_name"]:
+                return refused("A name change of this device is not finished; "
+                               "the block method was not changed.", 409)
+            # Null routes write no alias, so the old one would never be updated again
+            if new_method == "null_route" and device["rename_state"] == "incomplete":
+                return refused(
+                    f"The old object '{object_rename.describe(device, device['previous_name'])}' "
+                    "is still on the device. Press 'References updated, remove old object' "
+                    "before switching to Null Route.", 409)
 
-        logger.info("Switching device %s from %s to %s (cleanup_old=%s)", device_id, old_method, new_method, cleanup_old)
-        blocklist = blocklist_service.get_blocklist()
-        blocked_ips = [entry["ip_address"] for entry in blocklist]
-
-        steps = []
-
-        client = PfSenseClient(
-            host=device["hostname"],
-            username=device.get("web_username", ""),
-            password=device.get("web_password", ""),
-        )
-        apply_security(client, device)
-
-        if old_method == "floating_rule" and new_method == "null_route":
-            if cleanup_old:
-                # Remove floating rules
-                try:
-                    client.remove_floating_rules(ALIAS_NAME)
-                    steps.append({"step": "remove_floating_rules", "success": True, "message": "Floating rules removed."})
-                except Exception as e:
-                    steps.append({"step": "remove_floating_rules", "success": False, "message": str(e)})
-
-                # Remove alias
-                try:
-                    client.remove_alias(ALIAS_NAME)
-                    steps.append({"step": "remove_alias", "success": True, "message": "Alias removed."})
-                except Exception as e:
-                    steps.append({"step": "remove_alias", "success": False, "message": str(e)})
-            else:
-                steps.append({"step": "skip_cleanup", "success": True, "message": "Old floating rules and alias left in place."})
-
-            # Queue null route sync via operation_queue
-            if blocked_ips:
-                engine = RulesEngine(db_path=db_path)
-                operation_id = engine.onboard_device(device_id)
-                steps.append({"step": "create_null_routes", "success": True, "message": f"Sync queued for {len(blocked_ips)} IP(s). Check Operations Log."})
-
-        elif old_method == "null_route" and new_method == "floating_rule":
-            if cleanup_old and blocked_ips:
-                # Remove null routes for all blocked IPs
-                for ip in blocked_ips:
-                    try:
-                        client.remove_null_route(ip)
-                    except Exception as e:
-                        logger.warning("Could not remove null route for %s: %s", ip, e)
-                steps.append({"step": "remove_null_routes", "success": True, "message": f"Removed null routes for {len(blocked_ips)} IP(s)."})
-            elif not cleanup_old:
-                steps.append({"step": "skip_cleanup", "success": True, "message": "Old null routes left in place."})
-
-            # Create alias + floating rules
-            try:
-                client.ensure_alias_exists(ALIAS_NAME, blocked_ips)
-                steps.append({"step": "create_alias", "success": True, "message": f"Alias created with {len(blocked_ips)} IP(s)."})
-            except Exception as e:
-                steps.append({"step": "create_alias", "success": False, "message": str(e)})
-
-            try:
-                client.create_floating_rule(ALIAS_NAME)
-                steps.append({"step": "create_floating_rules", "success": True, "message": "Floating rules created."})
-            except Exception as e:
-                steps.append({"step": "create_floating_rules", "success": False, "message": str(e)})
-
-            # Queue sync via operation_queue
-            if blocked_ips:
-                engine = RulesEngine(db_path=db_path)
-                engine.onboard_device(device_id)
-
-        # Update the device's block_method in DB
-        with get_db(db_path) as conn:
-            conn.execute(
-                "UPDATE managed_devices SET block_method = ? WHERE id = ?",
-                (new_method, device_id),
+            client = PfSenseClient(
+                host=device["hostname"],
+                username=device.get("web_username", ""),
+                password=device.get("web_password", ""),
+                alias_name=device.get("group_name"),
             )
+            apply_security(client, device)
+            probe = client.probe()
+            if not probe.reachable or probe.kind is not None:
+                why = ("the device is unreachable" if not probe.reachable
+                       else f"the device could not be checked ({probe.kind} failure)")
+                return refused(f"Block method not changed: {why}.", 503)
 
-        all_ok = all(s["success"] for s in steps)
-        return jsonify({
-            "success": all_ok,
-            "steps": steps,
-            "message": f"Switched to {new_method}." if all_ok else "Switch completed with issues.",
-        })
+            logger.info("Switching device %s from %s to %s (cleanup_old=%s)",
+                        device_id, old_method, new_method, cleanup_old)
+            return _switch_method(db_path, device, client, new_method, cleanup_old)
+        finally:
+            lock.release()
     except Exception as e:
         logger.error("Error switching block method for device %s: %s", device_id, e)
         return jsonify({"success": False, "message": f"Switch failed: {e}"}), 500
+
+
+def _switch_method(db_path, device, client, new_method, cleanup_old):
+    """Run the steps of a block method switch. The caller holds the device lock."""
+    device_id = device["id"]
+    old_method = device.get("block_method") or "null_route"
+    steps = []
+
+    def run(name, action):
+        """Run one step; *action* returns its message. True if it succeeded."""
+        try:
+            steps.append({"step": name, "success": True, "message": action()})
+        except Exception as e:
+            logger.warning("Step %s of the method switch of device %s failed: %s",
+                           name, device_id, e)
+            steps.append({"step": name, "success": False, "message": str(e)})
+        return steps[-1]["success"]
+
+    with get_db(db_path) as conn:
+        listed = [r["ip_address"] for r in conn.execute(
+            "SELECT ip_address FROM block_entries ORDER BY id")]
+        # Unblocked IPs that may still be on the device are removed here too
+        recorded = [r["ip"] for r in conn.execute(
+            "SELECT ip FROM device_records WHERE device_id = ?", (device_id,))]
+        # Committed before the device changes: nothing counts as applied until
+        # the queued sync has confirmed it
+        device_records.unconfirm(conn, device_id)
+    on_device = list(dict.fromkeys(recorded + listed))
+    removed = []  # IPs confirmed to be gone from the old method
+
+    if new_method == "floating_rule":
+        def create_alias():
+            ips = _alias_ips(db_path, device, listed)
+            _record_alias_write(db_path, device_id, ips)
+            object_rename.write_alias(client, device, ips)
+            return f"Alias created with {len(ips)} IP(s)."
+
+        def create_rules():
+            client.create_floating_rule(client.alias_name)
+            return "Floating rules created."
+
+        def remove_routes():
+            # Owned routes the records and blocklist no longer name go too
+            owned = [str(r.network) for r in client.get_route_table().routes() if r.owned]
+            result = client.remove_null_routes_bulk(list(dict.fromkeys(on_device + owned)))
+            if result["failed"]:
+                raise RuntimeError(
+                    f"{len(result['failed'])} null route(s) could not be removed: "
+                    f"{result['failed'][0]['error']}")
+            removed.extend(result["success"] + result["skipped"])
+            return (f"Removed null routes for {len(result['success'])} IP(s). "
+                    f"{len(result.get('notes') or {})} manual route(s) left in place.")
+
+        # The new rules are in place before the routes go, so there is no gap
+        if run("create_alias", create_alias) and run("create_floating_rules", create_rules):
+            if cleanup_old:
+                run("remove_null_routes", remove_routes)
+            else:
+                steps.append({"step": "skip_cleanup", "success": True, "message": "Old null routes left in place."})
+
+    elif cleanup_old:
+        def remove_rules():
+            client.remove_floating_rules(client.alias_name)
+            return "Floating rules removed."
+
+        def remove_alias():
+            client.remove_alias(client.alias_name)
+            removed.extend(on_device)
+            return "Alias removed."
+
+        if not (run("remove_floating_rules", remove_rules) and run("remove_alias", remove_alias)):
+            def restore_rules():
+                ips = _alias_ips(db_path, device, listed)
+                _record_alias_write(db_path, device_id, ips)
+                object_rename.write_alias(client, device, ips)
+                client.create_floating_rule(client.alias_name)
+                return "Floating rules restored."
+
+            run("restore_floating_rules", restore_rules)
+    else:
+        steps.append({"step": "skip_cleanup", "success": True, "message": "Old floating rules and alias left in place."})
+
+    all_ok = all(s["success"] for s in steps)
+    with get_db(db_path) as conn:
+        if all_ok:
+            conn.execute(
+                "UPDATE managed_devices SET block_method = ? WHERE id = ?",
+                (new_method, device_id))
+            device_records.delete_records(conn, device_id, removed, old_method)
+        # After a failure each record still names both methods, so an unblock
+        # removes both
+        device_records.unconfirm(conn, device_id)
+
+    # Queued after the method is settled, so the worker sends under it
+    RulesEngine(db_path=db_path).onboard_device(device_id)
+    if all_ok and new_method == "null_route" and listed:
+        steps.append({"step": "create_null_routes", "success": True, "message": f"Sync queued for {len(listed)} IP(s). Check Operations Log."})
+
+    return jsonify({
+        "success": all_ok,
+        "steps": steps,
+        "message": (f"Switched to {new_method}." if all_ok else
+                    f"Switch failed; {old_method} stays in use and its rules are queued again."),
+    })

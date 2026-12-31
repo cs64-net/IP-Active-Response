@@ -11,7 +11,6 @@ from database import get_db
 
 logger = logging.getLogger(__name__)
 
-PFSENSE_ALIAS_NAME = "soc_blocklist"
 
 
 class PushEngine:
@@ -53,6 +52,7 @@ class PushEngine:
                     host=device["hostname"],
                     username=device["web_username"],
                     password=device["web_password"],
+                    alias_name=device.get("group_name"),
                 )
                 apply_security(client, device)
                 if action == "block":
@@ -61,14 +61,14 @@ class PushEngine:
                         # pfSense ignores address_subnet POST values, so
                         # incremental add/remove corrupts existing entries.
                         all_ips = self._get_all_blocked_ips()
-                        client.ensure_alias_exists(PFSENSE_ALIAS_NAME, all_ips)
+                        client.ensure_alias_exists(client.alias_name, all_ips)
                     else:
                         client.add_null_route(ip_address)
                 else:
                     if device.get("block_method") == "floating_rule":
                         # Rewrite entire alias from DB (IP already removed from DB)
                         all_ips = self._get_all_blocked_ips()
-                        client.ensure_alias_exists(PFSENSE_ALIAS_NAME, all_ips)
+                        client.ensure_alias_exists(client.alias_name, all_ips)
                     else:
                         client.remove_null_route(ip_address)
 

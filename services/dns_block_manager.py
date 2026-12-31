@@ -16,6 +16,7 @@ import time
 
 from database import get_db
 from services.rules_engine import RulesEngine, _write_audit_log
+from services.source_ownership import held_elsewhere
 
 logger = logging.getLogger(__name__)
 
@@ -277,11 +278,11 @@ class DNSBlockManager:
         return self._entry_to_dict(entry_id)
 
     def delete_entry(self, entry_id: int) -> None:
-        """Delete entry, remove exclusive IPs from blocklist, clean up dns_resolved_ips.
+        """Delete entry, unblock the IPs only it held, clean up dns_resolved_ips.
 
-        Checks each resolved IP for cross-references before removing from the
-        central blocklist. The CASCADE delete on dns_resolved_ips handles
-        cleanup of resolved IP records.
+        The CASCADE delete on dns_resolved_ips handles cleanup of resolved IP
+        records. A failed unblock is logged and does not stop the deletion; the
+        IPs stay visible on the blocklist.
 
         Args:
             entry_id: The database ID of the entry to delete.
@@ -297,23 +298,9 @@ class DNSBlockManager:
                 raise ValueError(f"DNS block entry with id {entry_id} not found")
             domain = entry["domain"]
 
-        # Get resolved IPs for this entry and find exclusive ones
-        resolved_ips = self._get_resolved_ips(entry_id)
-        exclusive_ips = [
-            ip for ip in resolved_ips
-            if self._is_ip_exclusive(ip, entry_id)
-        ]
-
-        # Remove exclusive IPs from blocklist via RulesEngine
-        if exclusive_ips:
-            added_by = f"dns:{domain}"
-            try:
-                self.rules_engine.process_unblock(exclusive_ips, added_by)
-            except Exception as e:
-                logger.error(
-                    "Error removing exclusive IPs for deleted DNS entry '%s': %s",
-                    domain, e,
-                )
+        _, removed_count = self._release_ips(
+            entry_id, domain, self._get_resolved_ips(entry_id),
+        )
 
         # Delete the entry (CASCADE removes dns_resolved_ips)
         with get_db(self.db_path) as conn:
@@ -328,13 +315,13 @@ class DNSBlockManager:
             details={
                 "entry_id": entry_id,
                 "domain": domain,
-                "exclusive_ips_removed": len(exclusive_ips),
+                "exclusive_ips_removed": removed_count,
             },
         )
 
         logger.info(
             "Deleted DNS block entry '%s' (id=%d), removed %d exclusive IPs",
-            domain, entry_id, len(exclusive_ips),
+            domain, entry_id, removed_count,
         )
 
     def get_entry(self, entry_id: int) -> dict:
@@ -441,48 +428,39 @@ class DNSBlockManager:
             ).fetchall()
             return [row["ip_address"] for row in rows]
 
-    def _is_ip_exclusive(self, ip: str, entry_id: int) -> bool:
-        """Check if IP is only referenced by this DNS block entry.
-
-        An IP is exclusive if:
-        1. No other dns_resolved_ips rows exist for that IP with a different entry_id
-        2. No feed_entries rows exist for that IP
-        3. The IP is not in block_entries with added_by NOT starting with 'dns:'
-           (i.e., not manually added or added by a feed)
+    def _release_ips(self, entry_id: int, domain: str, ips) -> tuple[set[str], int]:
+        """Unblock the IPs this entry drops that nothing else holds.
 
         Args:
-            ip: The IP address to check.
-            entry_id: The DNS block entry ID to check exclusivity against.
+            entry_id: The DNS block entry dropping the IPs.
+            domain: Its domain name (used for tagging).
+            ips: IPs as stored in dns_resolved_ips.
 
         Returns:
-            True if the IP is exclusive to this entry, False otherwise.
+            The IPs whose dns_resolved_ips rows can be deleted, and the number
+            of IPs removed from the blocklist. If the unblock fails, its IPs
+            are left out so that the next refresh tries them again.
         """
+        ips = set(ips)
+        if not ips:
+            return set(), 0
         with get_db(self.db_path) as conn:
-            # Check if any other DNS block entry has this IP
-            other_dns = conn.execute(
-                "SELECT 1 FROM dns_resolved_ips WHERE ip_address = ? AND dns_block_entry_id != ? LIMIT 1",
-                (ip, entry_id),
-            ).fetchone()
-            if other_dns:
-                return False
-
-            # Check if any feed has this IP
-            feed_ref = conn.execute(
-                "SELECT 1 FROM feed_entries WHERE ip_address = ? LIMIT 1",
-                (ip,),
-            ).fetchone()
-            if feed_ref:
-                return False
-
-            # Check if the IP was added by a non-DNS source
-            manual_entry = conn.execute(
-                "SELECT 1 FROM block_entries WHERE ip_address = ? AND added_by NOT LIKE 'dns:%' LIMIT 1",
-                (ip,),
-            ).fetchone()
-            if manual_entry:
-                return False
-
-            return True
+            held = held_elsewhere(conn, ips, excluding=("dns", entry_id))
+        releasable = sorted(ips - held)
+        if not releasable:
+            return held, 0
+        try:
+            result = self.rules_engine.process_unblock(
+                releasable, f"dns:{domain}", releasing=("dns", entry_id))
+            if result.get("errors"):
+                raise ValueError("; ".join(result["errors"]))
+        except Exception as e:
+            logger.error(
+                "Error removing %d IPs for DNS entry '%s': %s",
+                len(releasable), domain, e,
+            )
+            return held, 0
+        return ips, len(result.get("ips_removed", []))
 
     # ------------------------------------------------------------------
     # DNS lookup and diff sync methods
@@ -555,6 +533,52 @@ class DNSBlockManager:
                 continue
         return ips
 
+    def lookup(self, domain: str, dns_server: str, had_ips: bool = False,
+               failed_versions: set | None = None) -> tuple[set[str], str | None]:
+        """Resolve the A and AAAA records of *domain*, without storing anything.
+
+        Args:
+            had_ips: The entry already has addresses, so finding none is a failure.
+            failed_versions: The IP versions (4, 6) whose lookup failed are
+                added to it.
+
+        Returns:
+            The addresses found and, if the lookup failed, the reason.
+        """
+        lookup_failed = False
+        error_msg = None
+        all_ips = set()
+
+        try:
+            a_output = self._execute_dig(domain, dns_server, "A")
+            all_ips |= self._parse_dig_output(a_output)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as e:
+            lookup_failed = True
+            if failed_versions is not None:
+                failed_versions.add(4)
+            error_msg = f"A record lookup failed: {e}"
+            logger.warning("dig A failed for '%s': %s", domain, e)
+
+        try:
+            aaaa_output = self._execute_dig(domain, dns_server, "AAAA")
+            all_ips |= self._parse_dig_output(aaaa_output)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as e:
+            if failed_versions is not None:
+                failed_versions.add(6)
+            if not lookup_failed:
+                # A succeeded, so an AAAA failure alone is not a full failure
+                logger.warning("dig AAAA failed for '%s': %s", domain, e)
+            else:
+                error_msg += f"; AAAA record lookup failed: {e}"
+
+        # Zero valid IPs when the entry had some is a failure too
+        if not all_ips and had_ips:
+            lookup_failed = True
+            if not error_msg:
+                error_msg = "Lookup returned zero valid IPs (previous IPs existed)"
+
+        return all_ips, error_msg if lookup_failed and not all_ips else None
+
     def _compute_diff(self, entry_id: int, new_ips: set[str]) -> tuple[set[str], set[str]]:
         """Compare new IPs against stored dns_resolved_ips.
 
@@ -613,42 +637,12 @@ class DNSBlockManager:
         start_time = time.time()
         previous_ips = set(self._get_resolved_ips(entry_id))
 
-        # --- Execute dig lookups ---
-        lookup_failed = False
-        error_msg = None
-        all_ips = set()
-
-        try:
-            a_output = self._execute_dig(domain, dns_server, "A")
-            all_ips |= self._parse_dig_output(a_output)
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as e:
-            lookup_failed = True
-            error_msg = f"A record lookup failed: {e}"
-            logger.warning("dig A failed for '%s': %s", domain, e)
-
-        try:
-            aaaa_output = self._execute_dig(domain, dns_server, "AAAA")
-            all_ips |= self._parse_dig_output(aaaa_output)
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as e:
-            if not lookup_failed:
-                # Only treat as failure if A also failed or returned nothing
-                # If A succeeded with IPs, AAAA failure alone is not a full failure
-                logger.warning("dig AAAA failed for '%s': %s", domain, e)
-            else:
-                error_msg += f"; AAAA record lookup failed: {e}"
-
-        # If both lookups failed, it's a failure
-        if lookup_failed and not all_ips:
-            pass  # handled below
-
-        # Treat zero valid IPs when entry had previous IPs as lookup failure
-        if not all_ips and previous_ips:
-            lookup_failed = True
-            if not error_msg:
-                error_msg = "Lookup returned zero valid IPs (previous IPs existed)"
+        failed_versions = set()
+        all_ips, error_msg = self.lookup(
+            domain, dns_server, had_ips=bool(previous_ips), failed_versions=failed_versions)
 
         # --- Handle failure ---
-        if lookup_failed and not all_ips:
+        if error_msg:
             duration = time.time() - start_time
             consecutive_failures += 1
             new_status = "error" if consecutive_failures >= self.CONSECUTIVE_FAILURE_THRESHOLD else "failed"
@@ -703,50 +697,54 @@ class DNSBlockManager:
         # Add new IPs via RulesEngine
         added_by = f"dns:{domain}"
         ips_added_count = 0
+
+        ips_blocked = set()
+
+        ips_blocked = set()
+
+        def record(conn):
+            # Only a block that commits is recorded, so a failed add is retried.
+            # Includes IPs that were already listed: this entry holds them too
+            conn.executemany(
+                """INSERT OR IGNORE INTO dns_resolved_ips
+                   (dns_block_entry_id, ip_address)
+                   VALUES (?, ?)""",
+                [(entry_id, ip) for ip in ips_to_add],
+            )
+
         if ips_to_add:
             try:
                 result = self.rules_engine.process_block(
-                    list(ips_to_add), added_by, skip_invalid=True,
+                    list(ips_to_add), added_by, skip_invalid=True, record=record,
                 )
                 ips_added_count = len(result.get("ips_added", []))
+                if result.get("errors"):
+                    raise ValueError("; ".join(result["errors"]))
+                ips_blocked = ips_to_add  # recorded with the block
+                ips_blocked = ips_to_add  # recorded with the block
             except Exception as e:
                 logger.error(
                     "Error adding new IPs for DNS entry '%s': %s", domain, e,
                 )
 
+        # A failed lookup says nothing about the addresses of its version
+        unknown = {ip for ip in ips_to_remove
+                   if ipaddress.ip_address(ip.split("/")[0]).version in failed_versions}
+        ips_to_remove -= unknown
+
         # Handle stale IPs
-        ips_removed_count = 0
-        if ips_to_remove and stale_cleanup:
-            for stale_ip in ips_to_remove:
-                if self._is_ip_exclusive(stale_ip, entry_id):
-                    try:
-                        self.rules_engine.process_unblock([stale_ip], added_by)
-                        ips_removed_count += 1
-                    except Exception as e:
-                        logger.error(
-                            "Error removing stale IP %s for DNS entry '%s': %s",
-                            stale_ip, domain, e,
-                        )
+        released, ips_removed_count = set(), 0
+        if stale_cleanup:
+            released, ips_removed_count = self._release_ips(entry_id, domain, ips_to_remove)
 
         # Update dns_resolved_ips table
         with get_db(self.db_path) as conn:
-            # Insert new IPs
-            for ip in ips_to_add:
-                conn.execute(
-                    """INSERT OR IGNORE INTO dns_resolved_ips
-                       (dns_block_entry_id, ip_address)
-                       VALUES (?, ?)""",
-                    (entry_id, ip),
-                )
-
-            # Delete stale IPs (if cleanup enabled)
-            if stale_cleanup:
-                for ip in ips_to_remove:
-                    conn.execute(
-                        """DELETE FROM dns_resolved_ips
-                           WHERE dns_block_entry_id = ? AND ip_address = ?""",
-                        (entry_id, ip),
-                    )
+            # Delete released stale IPs
+            conn.executemany(
+                """DELETE FROM dns_resolved_ips
+                   WHERE dns_block_entry_id = ? AND ip_address = ?""",
+                [(entry_id, ip) for ip in released],
+            )
 
             # Update last_seen for all current IPs
             for ip in all_ips:
@@ -758,7 +756,8 @@ class DNSBlockManager:
                 )
 
         # Count current resolved IPs
-        current_ip_count = len(all_ips) if stale_cleanup else len(previous_ips | ips_to_add)
+        recorded = previous_ips | ips_blocked
+        current_ip_count = len((all_ips | unknown) & recorded if stale_cleanup else recorded)
 
         duration = time.time() - start_time
 

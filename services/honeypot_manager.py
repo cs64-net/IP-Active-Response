@@ -11,16 +11,63 @@ import logging
 import math
 import os
 import secrets
+import threading
 from datetime import datetime, timezone
 from typing import Optional
 
 from clients.net_security import global_settings
 from scripts.build_offline_bundle import default_output
 from database import get_db
+from services import paging
 from services.blocklist_service import BlocklistService
 from services.rules_engine import RulesEngine, _write_audit_log
+from services.source_ownership import held_elsewhere
 
 logger = logging.getLogger(__name__)
+
+# Alerts and removals each take several transactions. An alert that lands between
+# an unblock and the row delete would leave the two out of step. Module level
+# because managers are created per request; the app runs as one process.
+_block_lock = threading.RLock()
+
+
+ALERT_VIEW = paging.View(
+    sorts={"time": "ha.received_at", "ip": "ha.attacker_ip", "service": "ha.service_name",
+           "instance": "hi.name", "status": "ha.status"},
+    default_sort="-time",
+    search=("ha.attacker_ip", "ha.service_name", "hi.name"),
+    filters={"status": ("ha.status", ("processed", "blocked", "updated",
+                                      "skipped_protected", "skipped_invalid"))},
+    key="ha.id",
+)
+
+# One row per blocked IP
+_BLOCKED_SOURCE = """(
+    SELECT b.ip_address, b.honeypots, b.services, b.names_text, b.services_text,
+           b.lateral_movement, b.port_scanner, b.blocked_at,
+           COALESCE(a.hits, 0) AS hits, a.first_seen, a.last_seen
+    FROM (SELECT e.ip_address,
+                 json_group_array(DISTINCT i.name) AS honeypots,
+                 json_group_array(DISTINCT e.service_name) AS services,
+                 group_concat(i.name, ' ') AS names_text,
+                 group_concat(e.service_name, ' ') AS services_text,
+                 MAX(e.lateral_movement) AS lateral_movement,
+                 MAX(e.port_scanner) AS port_scanner,
+                 MAX(e.blocked_at) AS blocked_at
+          FROM honeypot_block_entries e
+          LEFT JOIN honeypot_instances i ON i.id = e.instance_id
+          GROUP BY e.ip_address) b
+    LEFT JOIN (SELECT attacker_ip, COUNT(*) AS hits,
+                      MIN(received_at) AS first_seen, MAX(received_at) AS last_seen
+               FROM honeypot_alerts GROUP BY attacker_ip) a ON a.attacker_ip = b.ip_address
+)"""
+
+BLOCKED_VIEW = paging.View(
+    sorts={"last_seen": "last_seen", "ip": "ip_address", "hits": "hits", "blocked_at": "blocked_at"},
+    default_sort="-last_seen",
+    search=("ip_address", "names_text", "services_text"),
+    key="ip_address",
+)
 
 
 class HoneypotManager:
@@ -111,71 +158,44 @@ class HoneypotManager:
     def delete_instance(self, instance_id: int) -> None:
         """Delete a honeypot instance, revoke its token, and unblock associated IPs.
 
-        Collects IPs that were only blocked because of this instance (no other
-        honeypot instances or non-honeypot sources) and unblocks them via
-        RulesEngine. The ON DELETE CASCADE constraint removes associated alerts
-        and honeypot_block_entries automatically.
+        Unblocks the IPs that nothing else holds, then deletes the instance. The
+        ON DELETE CASCADE constraint removes its alerts and
+        honeypot_block_entries, so a failed unblock keeps the instance for
+        another attempt.
 
         Args:
             instance_id: ID of the instance to delete.
 
         Raises:
-            ValueError: If the instance does not exist.
+            ValueError: If the instance does not exist or the unblock fails.
         """
-        ips_to_unblock = []
-
-        with get_db(self.db_path) as conn:
-            row = conn.execute(
-                "SELECT name, ip_address FROM honeypot_instances WHERE id = ?",
-                (instance_id,),
-            ).fetchone()
-            if not row:
-                raise ValueError(f"Honeypot instance with id {instance_id} not found.")
-
-            name = row["name"]
-            ip_address = row["ip_address"]
-
-            # Collect IPs blocked by this instance
-            blocked_rows = conn.execute(
-                "SELECT DISTINCT ip_address FROM honeypot_block_entries WHERE instance_id = ?",
-                (instance_id,),
-            ).fetchall()
-
-            for brow in blocked_rows:
-                ip = brow["ip_address"]
-
-                # Check if this IP is also blocked by OTHER honeypot instances
-                other_honeypot = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM honeypot_block_entries"
-                    " WHERE ip_address = ? AND instance_id != ?",
-                    (ip, instance_id),
+        with _block_lock:
+            with get_db(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT name, ip_address FROM honeypot_instances WHERE id = ?",
+                    (instance_id,),
                 ).fetchone()
-                if other_honeypot and other_honeypot["cnt"] > 0:
-                    continue
+                if not row:
+                    raise ValueError(f"Honeypot instance with id {instance_id} not found.")
 
-                # Check if this IP has non-honeypot sources in block_entries
-                non_honeypot = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM block_entries"
-                    " WHERE ip_address = ? AND added_by NOT LIKE 'honeypot:%'",
-                    (ip,),
-                ).fetchone()
-                if non_honeypot and non_honeypot["cnt"] > 0:
-                    continue
+                name = row["name"]
+                ip_address = row["ip_address"]
 
-                ips_to_unblock.append(ip)
+                blocked = [r["ip_address"] for r in conn.execute(
+                    "SELECT DISTINCT ip_address FROM honeypot_block_entries WHERE instance_id = ?",
+                    (instance_id,),
+                )]
+                held = held_elsewhere(conn, blocked, excluding=("honeypot", instance_id))
 
-            conn.execute(
-                "DELETE FROM honeypot_instances WHERE id = ?", (instance_id,)
-            )
+            ips_to_unblock = [ip for ip in blocked if ip not in held]
+            if ips_to_unblock:
+                held = self._unblock(ips_to_unblock, f"honeypot:instance_deleted:{name}",
+                                     ("honeypot", instance_id))["ips_held"]
+                ips_to_unblock = [ip for ip in ips_to_unblock if ip not in held]
 
-        # Unblock IPs that were only associated with this instance
-        if ips_to_unblock:
-            try:
-                self.rules_engine.process_unblock(ips_to_unblock, f"honeypot:instance_deleted:{name}")
-            except Exception:
-                logger.exception(
-                    "Failed to unblock %d IPs after deleting instance '%s'",
-                    len(ips_to_unblock), name,
+            with get_db(self.db_path) as conn:
+                conn.execute(
+                    "DELETE FROM honeypot_instances WHERE id = ?", (instance_id,)
                 )
 
         _write_audit_log(
@@ -268,46 +288,47 @@ class HoneypotManager:
                 (instance_id,),
             )
 
-    def unblock_ip(self, ip_address: str) -> None:
-        """Remove a honeypot-blocked IP from block_entries and honeypot_block_entries.
+    def unblock_ip(self, ip_address: str) -> Optional[str]:
+        """Remove an IP from the honeypot block list and unblock it.
 
-        If the IP also has non-honeypot sources, only the honeypot_block_entries
-        rows are removed (the block_entries row is preserved).
+        If a feed, DNS entry or manual block also holds the IP, only the
+        honeypot_block_entries rows are removed. If the unblock fails, the rows
+        stay so that it can be tried again.
 
         Args:
             ip_address: The IP address to unblock.
 
+        Returns:
+            The operation_id of the unblock, or None if the IP stays blocked.
+
         Raises:
-            ValueError: If the IP is not in honeypot_block_entries.
+            ValueError: If the IP is not in honeypot_block_entries or the
+                unblock fails.
         """
-        with get_db(self.db_path) as conn:
-            existing = conn.execute(
-                "SELECT id FROM honeypot_block_entries WHERE ip_address = ?",
-                (ip_address,),
-            ).fetchone()
-            if not existing:
-                raise ValueError(f"IP {ip_address} is not in the honeypot block list.")
+        with _block_lock:
+            with get_db(self.db_path) as conn:
+                existing = conn.execute(
+                    "SELECT id FROM honeypot_block_entries WHERE ip_address = ?",
+                    (ip_address,),
+                ).fetchone()
+                if not existing:
+                    raise ValueError(f"IP {ip_address} is not in the honeypot block list.")
+                has_other_sources = bool(
+                    held_elsewhere(conn, [ip_address], excluding=("honeypot", None)))
 
-            # Remove honeypot_block_entries
-            conn.execute(
-                "DELETE FROM honeypot_block_entries WHERE ip_address = ?",
-                (ip_address,),
-            )
+            operation_id = None
+            if not has_other_sources:
+                result = self._unblock([ip_address], "honeypot:manual_unblock",
+                                       ("honeypot", None))
+                has_other_sources = bool(result["ips_held"])
+                if not has_other_sources:
+                    operation_id = result["operation_id"]
 
-            # Check if IP has non-honeypot sources
-            non_honeypot = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM block_entries"
-                " WHERE ip_address = ? AND added_by NOT LIKE 'honeypot:%'",
-                (ip_address,),
-            ).fetchone()
-            has_other_sources = non_honeypot["cnt"] > 0 if non_honeypot else False
-
-        # If only honeypot source, unblock from devices too
-        if not has_other_sources:
-            try:
-                self.rules_engine.process_unblock([ip_address], "honeypot:manual_unblock")
-            except Exception:
-                logger.exception("Failed to unblock %s via RulesEngine", ip_address)
+            with get_db(self.db_path) as conn:
+                conn.execute(
+                    "DELETE FROM honeypot_block_entries WHERE ip_address = ?",
+                    (ip_address,),
+                )
 
         _write_audit_log(
             self.db_path,
@@ -317,8 +338,16 @@ class HoneypotManager:
             details={"ip_address": ip_address, "has_other_sources": has_other_sources},
         )
         logger.info("Manually unblocked honeypot IP %s", ip_address)
+        return operation_id
 
     # ── Internal Helpers ──
+
+    def _unblock(self, ips: list, user: str, releasing: tuple) -> dict:
+        """Unblock what nothing else holds, raising if the RulesEngine reports a failure."""
+        result = self.rules_engine.process_unblock(ips, user, releasing=releasing)
+        if result.get("errors"):
+            raise ValueError("; ".join(result["errors"]))
+        return result
 
     def _get_staleness_threshold(self, conn) -> int:
         """Read the honeypot_staleness_threshold from app_settings.
@@ -426,77 +455,85 @@ class HoneypotManager:
                 })
             return {"action": "skipped_protected"}
 
-        with get_db(self.db_path) as conn:
-            # Check if IP is already in block_entries
-            existing_block = conn.execute(
-                "SELECT id FROM block_entries WHERE ip_address = ?",
-                (normalized_ip,),
-            ).fetchone()
+        with _block_lock:
+            with get_db(self.db_path) as conn:
+                # No removal may fall between the check and the reference row
+                conn.execute("BEGIN IMMEDIATE")
+                # Check if IP is already in block_entries
+                existing_block = conn.execute(
+                    "SELECT id FROM block_entries WHERE ip_address = ?",
+                    (normalized_ip,),
+                ).fetchone()
 
-            added_by = f"honeypot:{instance_name}"
-            note = f"Honeypot alert: {service_name} on {instance_name}"
+                added_by = f"honeypot:{instance_name}"
+                note = f"Honeypot alert: {service_name} on {instance_name}"
 
+                if existing_block is None:
+                    # New IP — block it
+                    conn.execute(
+                        """INSERT INTO honeypot_alerts
+                           (attacker_ip, service_name, instance_id, alert_timestamp, status, raw_payload)
+                           VALUES (?, ?, ?, ?, 'blocked', ?)""",
+                        (normalized_ip, service_name, instance_id, timestamp, raw_payload),
+                    )
+                    # Insert honeypot_block_entries
+                    conn.execute(
+                        """INSERT INTO honeypot_block_entries
+                           (ip_address, instance_id, service_name)
+                           VALUES (?, ?, ?)
+                           ON CONFLICT (ip_address, instance_id, service_name)
+                           DO UPDATE SET blocked_at = CURRENT_TIMESTAMP""",
+                        (normalized_ip, instance_id, service_name),
+                    )
+                    # Update instance last_alert_at and alert_count
+                    conn.execute(
+                        """UPDATE honeypot_instances
+                           SET last_alert_at = CURRENT_TIMESTAMP, alert_count = alert_count + 1
+                           WHERE id = ?""",
+                        (instance_id,),
+                    )
+                    # Update threat indicators
+                    self._update_threat_indicators(conn, normalized_ip)
+
+                else:
+                    # Already blocked — update
+                    conn.execute(
+                        """INSERT INTO honeypot_alerts
+                           (attacker_ip, service_name, instance_id, alert_timestamp, status, raw_payload)
+                           VALUES (?, ?, ?, ?, 'updated', ?)""",
+                        (normalized_ip, service_name, instance_id, timestamp, raw_payload),
+                    )
+                    # Upsert honeypot_block_entries for this instance/service combo
+                    conn.execute(
+                        """INSERT INTO honeypot_block_entries
+                           (ip_address, instance_id, service_name)
+                           VALUES (?, ?, ?)
+                           ON CONFLICT (ip_address, instance_id, service_name)
+                           DO UPDATE SET blocked_at = CURRENT_TIMESTAMP""",
+                        (normalized_ip, instance_id, service_name),
+                    )
+                    # Update instance last_alert_at and alert_count
+                    conn.execute(
+                        """UPDATE honeypot_instances
+                           SET last_alert_at = CURRENT_TIMESTAMP, alert_count = alert_count + 1
+                           WHERE id = ?""",
+                        (instance_id,),
+                    )
+                    # Update threat indicators
+                    self._update_threat_indicators(conn, normalized_ip)
+
+            # Perform blocking outside the main transaction for new IPs
             if existing_block is None:
-                # New IP — block it
-                conn.execute(
-                    """INSERT INTO honeypot_alerts
-                       (attacker_ip, service_name, instance_id, alert_timestamp, status, raw_payload)
-                       VALUES (?, ?, ?, ?, 'blocked', ?)""",
-                    (normalized_ip, service_name, instance_id, timestamp, raw_payload),
-                )
-                # Insert honeypot_block_entries
-                conn.execute(
-                    """INSERT OR IGNORE INTO honeypot_block_entries
-                       (ip_address, instance_id, service_name)
-                       VALUES (?, ?, ?)""",
-                    (normalized_ip, instance_id, service_name),
-                )
-                # Update instance last_alert_at and alert_count
-                conn.execute(
-                    """UPDATE honeypot_instances
-                       SET last_alert_at = CURRENT_TIMESTAMP, alert_count = alert_count + 1
-                       WHERE id = ?""",
-                    (instance_id,),
-                )
-                # Update threat indicators
-                self._update_threat_indicators(conn, normalized_ip)
+                try:
+                    self.rules_engine.process_block(
+                        [attacker_ip], added_by, note
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to push block for %s via RulesEngine", normalized_ip
+                    )
 
-            else:
-                # Already blocked — update
-                conn.execute(
-                    """INSERT INTO honeypot_alerts
-                       (attacker_ip, service_name, instance_id, alert_timestamp, status, raw_payload)
-                       VALUES (?, ?, ?, ?, 'updated', ?)""",
-                    (normalized_ip, service_name, instance_id, timestamp, raw_payload),
-                )
-                # Upsert honeypot_block_entries for this instance/service combo
-                conn.execute(
-                    """INSERT OR IGNORE INTO honeypot_block_entries
-                       (ip_address, instance_id, service_name)
-                       VALUES (?, ?, ?)""",
-                    (normalized_ip, instance_id, service_name),
-                )
-                # Update instance last_alert_at and alert_count
-                conn.execute(
-                    """UPDATE honeypot_instances
-                       SET last_alert_at = CURRENT_TIMESTAMP, alert_count = alert_count + 1
-                       WHERE id = ?""",
-                    (instance_id,),
-                )
-                # Update threat indicators
-                self._update_threat_indicators(conn, normalized_ip)
-
-        # Perform blocking outside the main transaction for new IPs
         if existing_block is None:
-            try:
-                self.rules_engine.process_block(
-                    [attacker_ip], added_by, note
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to push block for %s via RulesEngine", normalized_ip
-                )
-
             _write_audit_log(
                 self.db_path,
                 event_type="honeypot_block",
@@ -595,73 +632,68 @@ class HoneypotManager:
         """Check for expired honeypot blocks and remove them.
 
         Reads honeypot_timeout from app_settings. If timeout is 0, blocks are
-        permanent and no expiry is performed. For each expired IP:
-        - If the IP has non-honeypot sources in block_entries, only remove
-          the honeypot_block_entries association.
-        - If the IP is only from honeypot sources, call RulesEngine.process_unblock
-          to remove from block_entries and enqueue device removal operations.
+        permanent and no expiry is performed. An IP expires when none of its
+        honeypot rows is newer than the timeout. For each expired IP:
+        - If a feed, DNS entry or manual block holds it, only remove the
+          honeypot_block_entries rows.
+        - Otherwise call RulesEngine.process_unblock and remove the rows after
+          it succeeds. If it fails, the rows stay for the next check.
         Writes audit_log entries with event_type 'honeypot_expiry' for each expired IP.
 
         Returns:
             Dict with 'expired_count' (int) and 'expired_ips' (list of str).
         """
         try:
-            expired_ips = []
-            ips_to_unblock = []
-            audit_entries = []
-            timeout = 86400
-
-            with get_db(self.db_path) as conn:
-                # Read timeout from app_settings
-                settings_row = conn.execute(
-                    "SELECT honeypot_timeout FROM app_settings WHERE id = 1"
-                ).fetchone()
-                timeout = settings_row["honeypot_timeout"] if settings_row and settings_row["honeypot_timeout"] is not None else 86400
-
-                # timeout=0 means permanent — skip expiry entirely
-                if timeout == 0:
-                    return {"expired_count": 0, "expired_ips": []}
-
-                # Find expired honeypot block entries
-                # blocked_at + timeout seconds < now
-                expired_rows = conn.execute(
-                    "SELECT DISTINCT ip_address FROM honeypot_block_entries"
-                    " WHERE CAST(strftime('%s', blocked_at) AS INTEGER) + ? < CAST(strftime('%s', 'now') AS INTEGER)",
-                    (timeout,),
-                ).fetchall()
-
-                if not expired_rows:
-                    return {"expired_count": 0, "expired_ips": []}
-
-                expired_ips = [row["ip_address"] for row in expired_rows]
-
-                for ip in expired_ips:
-                    # Check if IP has non-honeypot sources in block_entries
-                    non_honeypot = conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM block_entries"
-                        " WHERE ip_address = ? AND added_by NOT LIKE 'honeypot:%'",
-                        (ip,),
+            with _block_lock:
+                with get_db(self.db_path) as conn:
+                    # Read timeout from app_settings
+                    settings_row = conn.execute(
+                        "SELECT honeypot_timeout FROM app_settings WHERE id = 1"
                     ).fetchone()
+                    timeout = settings_row["honeypot_timeout"] if settings_row and settings_row["honeypot_timeout"] is not None else 86400
 
-                    has_other_sources = non_honeypot["cnt"] > 0 if non_honeypot else False
+                    # timeout=0 means permanent — skip expiry entirely
+                    if timeout == 0:
+                        return {"expired_count": 0, "expired_ips": []}
 
-                    # Remove honeypot_block_entries for this IP (all expired entries)
-                    conn.execute(
-                        "DELETE FROM honeypot_block_entries"
-                        " WHERE ip_address = ? AND CAST(strftime('%s', blocked_at) AS INTEGER) + ? < CAST(strftime('%s', 'now') AS INTEGER)",
-                        (ip, timeout),
+                    # IPs whose newest honeypot row has expired
+                    expired_ips = [row["ip_address"] for row in conn.execute(
+                        "SELECT ip_address FROM honeypot_block_entries GROUP BY ip_address"
+                        " HAVING MAX(CAST(strftime('%s', blocked_at) AS INTEGER)) + ?"
+                        " < CAST(strftime('%s', 'now') AS INTEGER)",
+                        (timeout,),
+                    )]
+
+                    if not expired_ips:
+                        return {"expired_count": 0, "expired_ips": []}
+
+                    # No honeypot row of these IPs is current, so none of them counts
+                    held = held_elsewhere(conn, expired_ips, excluding=("honeypot", None))
+
+                ips_to_unblock = [ip for ip in expired_ips if ip not in held]
+                if ips_to_unblock:
+                    try:
+                        kept = self._unblock(ips_to_unblock, "honeypot:expiry",
+                                             ("honeypot", None))["ips_held"]
+                        held.update(kept)
+                        ips_to_unblock = [ip for ip in ips_to_unblock if ip not in kept]
+                    except Exception:
+                        logger.exception("Failed to process unblock for expired honeypot IPs: %s", ips_to_unblock)
+                        expired_ips = [ip for ip in expired_ips if ip in held]
+                        ips_to_unblock = []
+
+                with get_db(self.db_path) as conn:
+                    # Rows added since the check are newer and are left in place
+                    conn.executemany(
+                        "DELETE FROM honeypot_block_entries WHERE ip_address = ?"
+                        " AND CAST(strftime('%s', blocked_at) AS INTEGER) + ? < CAST(strftime('%s', 'now') AS INTEGER)",
+                        [(ip, timeout) for ip in expired_ips],
                     )
 
-                    if not has_other_sources:
-                        # IP only from honeypot — queue for unblock
-                        ips_to_unblock.append(ip)
-
-                    # Collect audit log data for writing after transaction commits
-                    audit_entries.append({
-                        "ip": ip,
-                        "timeout": timeout,
-                        "has_other_sources": has_other_sources,
-                    })
+            audit_entries = [
+                {"ip": ip, "timeout": timeout, "has_other_sources": ip in held}
+                for ip in expired_ips
+            ]
 
             # Write audit logs outside the main transaction to avoid locking
             for entry in audit_entries:
@@ -676,13 +708,6 @@ class HoneypotManager:
                         "has_other_sources": entry["has_other_sources"],
                     },
                 )
-
-            # Process unblocks outside the main transaction
-            if ips_to_unblock:
-                try:
-                    self.rules_engine.process_unblock(ips_to_unblock, "honeypot:expiry")
-                except Exception:
-                    logger.exception("Failed to process unblock for expired honeypot IPs: %s", ips_to_unblock)
 
             logger.info("Honeypot expiry check: expired %d IPs, unblocked %d", len(expired_ips), len(ips_to_unblock))
             return {"expired_count": len(expired_ips), "expired_ips": expired_ips}
@@ -1030,38 +1055,51 @@ class HoneypotManager:
                 for row in rows
             ]
 
-    def get_blocked_summary(self) -> list:
-        """One entry per honeypot-blocked IP: who reported it, how, and device status."""
-        summary = {}
-        for row in self.get_blocked_ips():
-            item = summary.setdefault(row["ip_address"], {
-                "ip_address": row["ip_address"], "honeypots": [], "services": [],
-                "lateral_movement": False, "port_scanner": False,
-            })
-            for key, value in (("honeypots", row["instance_name"]), ("services", row["service_name"])):
-                if value and value not in item[key]:
-                    item[key].append(value)
-            item["lateral_movement"] |= row["lateral_movement"]
-            item["port_scanner"] |= row["port_scanner"]
-
+    def get_alerts_page(self, query: paging.Request) -> dict:
+        """One page of the alert history; ``query`` comes from ``ALERT_VIEW``."""
         with get_db(self.db_path) as conn:
-            for ip, item in summary.items():
-                seen = conn.execute(
-                    "SELECT COUNT(*) AS hits, MIN(received_at) AS first, MAX(received_at) AS last"
-                    " FROM honeypot_alerts WHERE attacker_ip = ?", (ip,)).fetchone()
-                item.update(hits=seen["hits"], first_seen=seen["first"], last_seen=seen["last"])
-                latest = conn.execute(
-                    "SELECT raw_payload FROM honeypot_alerts WHERE attacker_ip = ?"
-                    " ORDER BY id DESC LIMIT 1", (ip,)).fetchone()
-                item["detail"] = self._describe(latest["raw_payload"] if latest else None)
-                entry = conn.execute(
-                    "SELECT id FROM block_entries WHERE ip_address = ?", (ip,)).fetchone()
-                item["blocked"] = entry is not None
-                item["push_statuses"] = [dict(r) for r in conn.execute(
-                    "SELECT COALESCE(NULLIF(d.friendly_name, ''), d.hostname) AS device, p.status"
-                    " FROM push_statuses p JOIN managed_devices d ON d.id = p.device_id"
-                    " WHERE p.block_entry_id = ?", (entry["id"],))] if entry else []
-        return sorted(summary.values(), key=lambda i: i["last_seen"] or "", reverse=True)
+            return paging.fetch(
+                conn, query,
+                columns="ha.id, ha.attacker_ip, ha.service_name, ha.instance_id,"
+                        " ha.alert_timestamp, ha.received_at, ha.status, ha.raw_payload,"
+                        " hi.name AS instance_name",
+                source="honeypot_alerts ha"
+                       " LEFT JOIN honeypot_instances hi ON ha.instance_id = hi.id",
+            )
+
+    def get_blocked_summary(self, query: paging.Request, push_status) -> dict:
+        """One page with one item per honeypot-blocked IP: who reported it, how,
+        and device status. ``query`` comes from ``BLOCKED_VIEW``.
+
+        ``push_status(conn, entry_ids)`` returns the ``push_status`` fields of
+        each blocklist entry. ``blocked_total`` counts all blocked IPs, whatever
+        the search. The number of queries does not depend on the number of IPs.
+        """
+        with get_db(self.db_path) as conn:
+            page = paging.fetch(conn, query, columns="*", source=_BLOCKED_SOURCE)
+            page["blocked_total"] = conn.execute(
+                "SELECT COUNT(DISTINCT ip_address) FROM honeypot_block_entries").fetchone()[0]
+            ips = [item["ip_address"] for item in page["items"]]
+            marks = ",".join("?" * len(ips))
+            payloads = {row["attacker_ip"]: row["raw_payload"] for row in conn.execute(
+                "SELECT attacker_ip, raw_payload FROM honeypot_alerts WHERE id IN"
+                f" (SELECT MAX(id) FROM honeypot_alerts WHERE attacker_ip IN ({marks})"
+                "  GROUP BY attacker_ip)", ips)}
+            entries = {row["ip_address"]: row["id"] for row in conn.execute(
+                f"SELECT id, ip_address FROM block_entries WHERE ip_address IN ({marks})", ips)}
+            push = push_status(conn, list(entries.values()))
+        for item in page["items"]:
+            ip = item["ip_address"]
+            del item["names_text"], item["services_text"]
+            for key in ("honeypots", "services"):
+                item[key] = [value for value in json.loads(item[key]) if value]
+            item["lateral_movement"] = bool(item["lateral_movement"])
+            item["port_scanner"] = bool(item["port_scanner"])
+            item["detail"] = self._describe(payloads.get(ip))
+            item["blocked"] = ip in entries
+            item.update(push.get(entries.get(ip), {}))
+        return page
+
 
     @staticmethod
     def _describe(raw_payload) -> str:

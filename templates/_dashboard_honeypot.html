@@ -2,77 +2,92 @@
     <div class="card blocklist-card mb-4">
         <div class="card-header d-flex justify-content-between align-items-center py-3">
             <h5 class="mb-0 fw-semibold"><i class="bi bi-bug me-2"></i>Honeypot blocked IPs</h5>
-            <input type="text" id="hpbSearch" class="form-control form-control-sm" style="max-width:250px" placeholder="Search IP or honeypot...">
         </div>
-        <div class="card-body p-0">
-            <div class="table-responsive">
-                <table class="table table-hover mb-0">
-                    <thead><tr>
-                        <th>Attacker IP</th><th>Reported by</th><th>How it was detected</th>
-                        <th>Seen</th><th>Blocked on devices</th><th></th>
-                    </tr></thead>
-                    <tbody id="hpbRows"></tbody>
-                </table>
-            </div>
-        </div>
+        <div class="card-body p-3" id="hpb-list"></div>
     </div>
 </div>
 
 <script>
 (function() {
-    var rows = [];
-    var body = document.getElementById('hpbRows');
-    var search = document.getElementById('hpbSearch');
+    var box = document.getElementById('hpb-list');
 
-    function badge(text, cls) { return '<span class="badge ' + cls + ' me-1">' + esc(text) + '</span>'; }
-
-    function render() {
-        var term = search.value.toLowerCase();
-        var shown = rows.filter(function(r) {
-            return !term || (r.ip_address + ' ' + r.honeypots.join(' ') + ' ' + r.services.join(' ')).toLowerCase().indexOf(term) !== -1;
-        });
-        document.getElementById('hpbCount').textContent = rows.length;
-        if (!shown.length) {
-            body.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-4">No IPs blocked by a honeypot.</td></tr>';
-            return;
-        }
-        body.innerHTML = shown.map(function(r) {
-            var how = r.services.map(function(s) { return badge(s.toUpperCase(), 'bg-danger bg-opacity-50'); }).join('') +
-                (r.lateral_movement ? badge('Lateral movement', 'bg-warning text-dark') : '') +
-                (r.port_scanner ? badge('Port scanner', 'bg-info text-dark') : '') +
-                (r.detail ? '<div class="small text-muted">' + esc(r.detail) + '</div>' : '');
-            var pushed = !r.blocked ? badge('No longer blocked', 'bg-secondary') :
-                (r.push_statuses.length ? r.push_statuses.map(function(p) {
-                    var cls = p.status === 'success' ? 'bg-success' : p.status === 'failed' ? 'bg-danger' : 'bg-warning text-dark';
-                    return badge(p.device + ': ' + p.status, cls);
-                }).join('') : '<span class="text-muted small">No devices</span>');
-            return '<tr><td><code>' + esc(r.ip_address) + '</code></td>' +
-                '<td>' + r.honeypots.map(function(h) { return badge(h, 'bg-primary bg-opacity-50'); }).join('') + '</td>' +
-                '<td>' + how + '</td>' +
-                '<td class="small">' + esc(r.hits) + ' hit' + (r.hits === 1 ? '' : 's') +
-                    '<div class="text-muted">first ' + esc(r.first_seen) + '<br>last ' + esc(r.last_seen) + ' UTC</div></td>' +
-                '<td>' + pushed + '</td>' +
-                '<td><button type="button" class="btn btn-sm btn-outline-warning" data-unblock="' + esc(r.ip_address) + '"><i class="bi bi-unlock me-1"></i>Unblock</button></td></tr>';
-        }).join('');
+    function node(tag, className, content) {
+        var element = document.createElement(tag);
+        element.className = className || '';
+        if (content !== undefined) element.textContent = content;
+        return element;
+    }
+    function badge(text, cls) { return node('span', 'badge ' + cls + ' me-1', text); }
+    function group(children) {
+        var element = node('div');
+        element.append.apply(element, children);
+        return element;
     }
 
-    function load() {
-        fetch("{{ url_for('dashboard.api_honeypot_blocked') }}")
-            .then(function(r) { return r.json(); })
-            .then(function(data) { rows = data.blocked || []; render(); })
-            .catch(function() {});
-    }
-
-    body.addEventListener('click', function(e) {
-        var btn = e.target.closest('[data-unblock]');
-        if (!btn || !confirm('Unblock ' + btn.dataset.unblock + '?')) return;
-        btn.disabled = true;
-        fetch('/honeypot/unblock/' + btn.dataset.unblock, {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
-            .then(function(r) { return r.json(); })
-            .then(function(data) { if (!data.success) alert(data.message); load(); });
+    var list = ui.list(box, {
+        url: "{{ url_for('dashboard.api_honeypot_blocked') }}",
+        search: 'Search IP or honeypot...',
+        empty: 'No IPs blocked by a honeypot.',
+        sort: '-last_seen',
+        columns: [
+            {label: 'Attacker IP', sort: 'ip', render: function(r) { return node('code', '', r.ip_address); }},
+            {label: 'Reported by', render: function(r) {
+                return group(r.honeypots.map(function(h) { return badge(h, 'bg-primary bg-opacity-50'); }));
+            }},
+            {label: 'How it was detected', render: function(r) {
+                var how = r.services.map(function(s) { return badge(s.toUpperCase(), 'bg-danger bg-opacity-50'); });
+                if (r.lateral_movement) how.push(badge('Lateral movement', 'bg-warning text-dark'));
+                if (r.port_scanner) how.push(badge('Port scanner', 'bg-info text-dark'));
+                if (r.detail) how.push(node('div', 'small text-muted', r.detail));
+                return group(how);
+            }},
+            {label: 'Seen', sort: 'last_seen', className: 'small', render: function(r) {
+                var seen = group([r.hits + ' hit' + (r.hits === 1 ? '' : 's')]);
+                seen.append(node('div', 'text-muted', 'first ' + (r.first_seen || '—')),
+                            node('div', 'text-muted', 'last ' + (r.last_seen || '—') + ' UTC'));
+                return seen;
+            }},
+            {label: 'Blocked on devices', render: function(r) {
+                if (!r.blocked) return badge('No longer blocked', 'bg-secondary');
+                var cell = ui.status(r.push_status, {
+                    id: r.ip_address,
+                    // openDrill comes from dashboard.html, which includes this file
+                    onSelect: function(category) { window.openDrill(r.ip_address, category); }
+                });
+                if (r.route_notes) {
+                    cell.append(node('small', 'text-body-secondary',
+                        'Already blocked by a manual route: ' + r.route_notes));
+                }
+                var skips = ui.skipText(r.protected_skips);
+                if (skips) cell.append(node('small', 'text-body-secondary', skips));
+                return cell;
+            }},
+            {label: '', render: function(r) {
+                var button = node('button', 'btn btn-sm btn-outline-warning');
+                button.type = 'button';
+                button.dataset.unblock = r.ip_address;
+                button.dataset.focus = 'unblock ' + r.ip_address;
+                button.append(node('i', 'bi bi-unlock me-1'), 'Unblock');
+                return button;
+            }}
+        ],
+        onData: function(data) { document.getElementById('hpbCount').textContent = data.blocked_total; }
     });
-    search.addEventListener('input', render);
-    load();
-    setInterval(load, 5000);
+
+    box.addEventListener('click', function(e) {
+        var btn = e.target.closest('[data-unblock]');
+        if (!btn) return;
+        ui.confirm('Unblock ' + btn.dataset.unblock + '?').then(function(ok) {
+            if (!ok) return;
+            btn.disabled = true;
+            fetch('/honeypot/unblock/' + btn.dataset.unblock, {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
+                .then(function(r) { return r.json(); })
+                .then(function(data) { if (!data.success) ui.toast(data.message, {type: 'error'});
+                    if (data.summary) window.showSummary(data.summary);  // from dashboard.html
+                    load();
+                });
+        });
+    });
+    var load = ui.poll('honeypot-blocked', list.refresh, 5000);
 })();
 </script>

@@ -1,0 +1,175 @@
+<table id="ruletable" class="table table-hover table-striped table-condensed" style="overflow-x: 'visible'">
+				<thead>
+					<tr>
+						<th><input type="checkbox" id="selectAll" name="selectAll" /></th>
+						<th><!-- status icons --></th>
+						<th>States</th>
+						<th>Interfaces</th>
+						<th>Protocol</th>
+						<th>Source</th>
+						<th>Port</th>
+						<th>Destination</th>
+						<th>Port</th>
+						<th>Gateway</th>
+						<th>Queue</th>
+						<th>Schedule</th>
+						<th>Description</th>
+						<th>Actions</th>
+					</tr>
+				</thead>
+
+			<tbody class="user-entries">
+							<tr id="fr0" onClick="fr_toggle(0)" ondblclick="document.location='firewall_rules_edit.php?id=0';" >
+						<td>
+							<input type="checkbox" id="frc0" onClick="fr_toggle(0)" name="rule[]" value="0"/>
+						</td>
+
+									<td title="traffic is blocked">
+									<a href="?if=FloatingRules&amp;act=toggle&amp;id=0" usepost>
+								<i class="fa-solid fa-times text-danger" title="click to toggle enabled/disabled status"></i>
+							</a>
+			<i class="fa-solid fa-forward text-success" title="&quot;Quick&quot; rule. Applied immediately on match."></i>						</td>
+					<td><a href="diag_dump_states.php?ruleid=90" data-toggle="popover" data-trigger="hover focus" title="States details" data-content="Tracking ID: 1700000001<br />evaluations: 5.367K<br />packets: 0<br />bytes: 0 B<br />states: 0<br />state creations: 0" data-html="true" usepost>0/0 B</a><br /></td>
+						<td onclick="fr_toggle(0)" id="frd0" ondblclick="document.location='firewall_rules_edit.php?id=6';">
+			Any			</td>
+				<td>
+	IPv4  *						</td>
+						<td>
+															<a href="/firewall_aliases_edit.php?id=0" data-toggle="popover" data-trigger="hover focus" title="Alias details" data-content="<table>
+<thead>
+<tr>
+<th>Value</th><th  style='padding-left: 10px;'>Description</th></tr>
+</thead>
+<tbody>
+	<tr>
+		<td>
+192.0.2.1/32		</td>
+		<td style='padding-left: 10px;'>
+SOC blocked entry		</td>
+	</tr>
+	<tr>
+		<td>
+192.0.2.2/32		</td>
+		<td style='padding-left: 10px;'>
+SOC blocked entry		</td>
+	</tr>
+	<tr>
+		<td>
+192.0.2.3/32		</td>
+		<td style='padding-left: 10px;'>
+SOC blocked entry		</td>
+	</tr>
+	<tr>
+		<td>
+192.0.2.4/32		</td>
+		<td style='padding-left: 10px;'>
+SOC blocked entry		</td>
+	</tr>
+</tbody>
+</table>
+" data-html="true">
+									soc_<wbr>blocklist								</a>
+													</td>
+						<td>
+															*													</td>
+						<td>
+															*													</td>
+						<td>
+															*													</td>
+						<td>
+															<span>
+																								*															</span>
+						</td>
+						<td>
+							none						</td>
+						<td>
+														&nbsp;						</td>
+						<td>
+							SOC IP Blocker — Inbound block (soc_blocklist)						</td>
+						<td class="action-icons">
+												<!-- disable -->
+							<a	class="fa-solid fa-anchor icon-pointer" id="Xmove_0" title="Move checked rules above this one. Shift+Click to move checked rules below."></a>
+							<a href="firewall_rules_edit.php?id=0" class="fa-solid fa-pencil" title="Edit"></a>
+							<a href="firewall_rules_edit.php?dup=0" class="fa-regular fa-clone" title="Copy"></a>
+							<a href="?act=toggle&amp;if=FloatingRules&amp;id=0" class="fa-solid fa-ban" title="Disable" usepost></a>
+							<a href="?act=del&amp;if=FloatingRules&amp;id=0" class="fa-solid fa-trash-can" title="Delete this rule" usepost></a>
+												</td>
+					</tr>
+							<tr id="fr1" onClick="fr_toggle(1)" ondblclick="document.location='firewall_rules_edit.php?id=1';" >
+						<td>
+							<input type="checkbox" id="frc1" onClick="fr_toggle(1)" name="rule[]" value="1"/>
+						</td>
+
+									<td title="traffic is blocked">
+									<a href="?if=FloatingRules&amp;act=toggle&amp;id=1" usepost>
+								<i class="fa-solid fa-times text-danger" title="click to toggle enabled/disabled status"></i>
+							</a>
+			<i class="fa-solid fa-forward text-success" title="&quot;Quick&quot; rule. Applied immediately on match."></i>						</td>
+					<td><a href="diag_dump_states.php?ruleid=90" data-toggle="popover" data-trigger="hover focus" title="States details" data-content="Tracking ID: 1700000002<br />evaluations: 5.137K<br />packets: 24<br />bytes: 2 KiB<br />states: 0<br />state creations: 0" data-html="true" usepost>0/2 KiB</a><br /></td>
+						<td onclick="fr_toggle(1)" id="frd1" ondblclick="document.location='firewall_rules_edit.php?id=6';">
+			Any			</td>
+				<td>
+	IPv4  *						</td>
+						<td>
+															*													</td>
+						<td>
+															*													</td>
+						<td>
+															<a href="/firewall_aliases_edit.php?id=0" data-toggle="popover" data-trigger="hover focus" title="Alias details" data-content="<table>
+<thead>
+<tr>
+<th>Value</th><th  style='padding-left: 10px;'>Description</th></tr>
+</thead>
+<tbody>
+	<tr>
+		<td>
+192.0.2.1/32		</td>
+		<td style='padding-left: 10px;'>
+SOC blocked entry		</td>
+	</tr>
+	<tr>
+		<td>
+192.0.2.2/32		</td>
+		<td style='padding-left: 10px;'>
+SOC blocked entry		</td>
+	</tr>
+	<tr>
+		<td>
+192.0.2.3/32		</td>
+		<td style='padding-left: 10px;'>
+SOC blocked entry		</td>
+	</tr>
+	<tr>
+		<td>
+192.0.2.4/32		</td>
+		<td style='padding-left: 10px;'>
+SOC blocked entry		</td>
+	</tr>
+</tbody>
+</table>
+" data-html="true">
+									soc_<wbr>blocklist								</a>
+													</td>
+						<td>
+															*													</td>
+						<td>
+															<span>
+																								*															</span>
+						</td>
+						<td>
+							none						</td>
+						<td>
+														&nbsp;						</td>
+						<td>
+							SOC IP Blocker — Outbound block (soc_blocklist)						</td>
+						<td class="action-icons">
+												<!-- disable -->
+							<a	class="fa-solid fa-anchor icon-pointer" id="Xmove_1" title="Move checked rules above this one. Shift+Click to move checked rules below."></a>
+							<a href="firewall_rules_edit.php?id=1" class="fa-solid fa-pencil" title="Edit"></a>
+							<a href="firewall_rules_edit.php?dup=1" class="fa-regular fa-clone" title="Copy"></a>
+							<a href="?act=toggle&amp;if=FloatingRules&amp;id=1" class="fa-solid fa-ban" title="Disable" usepost></a>
+							<a href="?act=del&amp;if=FloatingRules&amp;id=1" class="fa-solid fa-trash-can" title="Delete this rule" usepost></a>
+												</td>
+					</tr>
+			</tbody>
+		</table>

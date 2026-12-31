@@ -12,8 +12,10 @@ from flask import Blueprint, jsonify, request
 from auth import login_required
 from config import Config
 from routes.geo_data import COUNTRIES
+from routes.preview import preview_failure, preview_result
 from services.feed_manager import FeedManager
 from services.feed_scheduler import FeedScheduler
+from services.feed_types import FeedFetchError
 from services.rules_engine import _write_audit_log
 
 logger = logging.getLogger(__name__)
@@ -53,6 +55,14 @@ def _ipv4_url(country_code: str) -> str:
 def _ipv6_url(country_code: str) -> str:
     """Return ipdeny.com IPv6 aggregated zone URL."""
     return f"https://www.ipdeny.com/ipv6/ipaddresses/aggregated/{country_code}-aggregated.zone"
+
+
+def _requested_versions(value) -> list:
+    """The IP versions of a request: IPv4 unless a non-empty list says otherwise."""
+    if not isinstance(value, list) or not value:
+        return ["ipv4"]
+    return [v.lower() for v in value
+            if isinstance(v, str) and v.lower() in ("ipv4", "ipv6")]
 
 
 def get_enabled_countries(feed_manager: FeedManager) -> set:
@@ -141,6 +151,43 @@ def disable():
         return jsonify({"success": False, "message": "An unexpected error occurred."}), 500
 
 
+@geo_bp.route("/geo-blocks/preview", methods=["POST"])
+@login_required
+def preview():
+    """Count the entries enabling a country would add, over the selected versions."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    country_code = str(data.get("country_code", "")).strip().lower()
+    if country_code not in COUNTRIES:
+        return preview_failure(f"Unknown country code: {country_code}")
+    versions = _requested_versions(data.get("ip_versions"))
+    if not versions:
+        return preview_failure("At least one IP version (ipv4 or ipv6) is required")
+
+    parser = _get_feed_manager().feed_parser
+    count, fetched, errors = 0, 0, []
+    for version, zone_url, label in (("ipv4", _ipv4_url, "IPv4"),
+                                     ("ipv6", _ipv6_url, "IPv6")):
+        if version not in versions:
+            continue
+        try:
+            ips = parser.fetch_and_parse(zone_url(country_code)).ip_set
+        except FeedFetchError as e:
+            errors.append(f"{label}: {e}")
+            continue
+        if not ips:
+            errors.append(f"{label}: Test fetch returned zero valid IPs")
+            continue
+        count += len(ips)
+        fetched += 1
+    # As when enabling, one version is enough; the others are reported
+    if not fetched:
+        return preview_failure(
+            f"No IP data available for {COUNTRIES[country_code]}. {'; '.join(errors)}")
+    return preview_result(count, errors=errors)
+
+
 @geo_bp.route("/geo-blocks/enable", methods=["POST"])
 @login_required
 def enable():
@@ -159,9 +206,7 @@ def enable():
         return jsonify({"success": False, "message": "refresh_interval must be an integer between 60 and 86400"}), 400
 
     # Validate ip_versions
-    if not isinstance(ip_versions, list) or not ip_versions:
-        ip_versions = ["ipv4"]
-    ip_versions = [v.lower() for v in ip_versions if v.lower() in ("ipv4", "ipv6")]
+    ip_versions = _requested_versions(ip_versions)
     if not ip_versions:
         return jsonify({"success": False, "message": "At least one IP version (ipv4 or ipv6) is required"}), 400
 

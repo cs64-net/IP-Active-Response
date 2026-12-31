@@ -167,7 +167,7 @@ def block_bulk():
             }), 400
         return jsonify({
             "success": True,
-            "message": f"{len(result['ips_added'])} IP(s) blocked.",
+            "message": f"{len(result['ips_added']) + len(result['ips_held'])} IP(s) blocked.",
             "ips_added": result["ips_added"],
             "operation_id": result["operation_id"],
         })
@@ -195,7 +195,8 @@ def unblock_ip():
             return jsonify({"success": False, "message": "; ".join(result["errors"])}), 400
         return jsonify({
             "success": True,
-            "message": f"IP {ip} removed from blocklist.",
+            "message": (f"IP {ip} removed from blocklist." if result["ips_removed"]
+                        else f"IP {ip} is not in the blocklist. Nothing was removed."),
             "operation_id": result["operation_id"],
         })
     except Exception as e:

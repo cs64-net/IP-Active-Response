@@ -170,15 +170,26 @@ def test_identity_checks_are_off_by_default(tmp_path, monkeypatch):
 def _linux_with_output(monkeypatch, stdout, stderr=""):
     linux = LinuxClient("h", 22, "u", password="p")
     monkeypatch.setattr(linux, "_get_ssh_client", lambda: type("C", (), {"close": lambda s: None})())
-    monkeypatch.setattr(linux, "_run_cmd", lambda c, cmd: (1, stdout, stderr))
+
+    def run(_client, cmd):
+        # Route reads succeed on an empty table; only the change batch misbehaves
+        if cmd == "ip -V":
+            return 0, "ip utility, iproute2-6.1.0", ""
+        if " route show " in cmd or "rt_protos" in cmd:
+            return 0, "", ""
+        return 1, stdout, stderr
+
+    monkeypatch.setattr(linux, "_run_cmd", run)
     return linux
 
 
 def test_linux_bulk_reports_failure_when_nothing_ran(monkeypatch):
     linux = _linux_with_output(monkeypatch, "", "bash: sudo: command not found")
-    for result in (linux.add_null_routes_bulk(["1.1.1.1/32"]),
-                   linux.remove_null_routes_bulk(["1.1.1.1/32"])):
-        assert not result["success"] and result["failed"][0]["ip"] == "1.1.1.1/32"
+    result = linux.add_null_routes_bulk(["1.1.1.1/32"])
+    assert not result["success"] and result["failed"][0]["ip"] == "1.1.1.1/32"
+    # Nothing is owned on an empty table, so a removal changes nothing
+    result = linux.remove_null_routes_bulk(["1.1.1.1/32"])
+    assert not result["success"] and result["skipped"] == ["1.1.1.1/32"]
 
 
 def test_linux_bulk_counts_only_confirmed(monkeypatch):
@@ -206,7 +217,7 @@ def test_honeypot_name_cannot_break_out_of_confirm(client):
     csrf = login(client)
     assert add_honeypot(client, csrf, "x');alert(1);//", "10.1.1.2", {"ssh": 2222}).get_json()["success"]
     page = client.get("/honeypot").data
-    assert b"x\\u0027);alert(1)" in page and b"x&#39;);alert(1);//? This" not in page
+    assert b"data-confirm=\"Delete instance x&#39;);alert(1);//?" in page and b"x');alert(1)" not in page
 
 def test_connection_settings_apply_to_clients(client):
     csrf = login(client)
@@ -268,7 +279,7 @@ def test_connection_status_and_dashboard_tab(client):
         "logtype": 2000, "src_host": "203.0.113.50", "dst_port": 21,
         "logdata": {"USERNAME": "root", "PASSWORD": "SECRET-GUESS"}})
     response = client.get("/api/dashboard/honeypot")
-    entry = next(e for e in response.get_json()["blocked"] if e["ip_address"] == "203.0.113.50/32")
+    entry = next(e for e in response.get_json()["items"] if e["ip_address"] == "203.0.113.50/32")
     assert entry["honeypots"] == ["trap"] and entry["services"] == ["ftp"] and entry["blocked"]
     assert entry["detail"] == "port 21, tried user 'root'" and b"SECRET-GUESS" not in response.data
     removed = client.post("/honeypot/unblock/203.0.113.50/32",

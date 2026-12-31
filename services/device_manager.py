@@ -6,10 +6,21 @@ import sqlite3
 from typing import Dict, List, Optional
 
 from database import get_db
+from services import object_names, object_rename
 
 logger = logging.getLogger(__name__)
 
 CLOUD_DEVICE_TYPES = {"aws_waf", "azure_nsg", "gcp_firewall", "oci_nsg"}
+
+
+# Keys of cloud_credentials that the Edit Device form can replace
+CLOUD_CREDENTIAL_KEYS = {
+    "aws_waf": ("access_key", "secret_key"),
+    "azure_nsg": ("tenant_id", "client_id", "client_secret",
+                  "subscription_id", "resource_group"),
+    "gcp_firewall": ("service_account_json", "network_name"),
+    "oci_nsg": ("tenancy_ocid", "user_ocid", "api_key_pem", "fingerprint"),
+}
 
 
 class DeviceManager:
@@ -19,7 +30,8 @@ class DeviceManager:
         self.db_path = db_path
 
     def add_pfsense(self, hostname: str, username: str, password: str,
-                    block_method: str, friendly_name: str = "") -> Dict:
+                    block_method: str, friendly_name: str = "",
+                    group_name: str = "") -> Dict:
         """Register a new pfSense firewall.
 
         Args:
@@ -38,6 +50,7 @@ class DeviceManager:
         if block_method not in ("null_route", "floating_rule"):
             raise ValueError(f"Invalid block_method: {block_method}. Must be 'null_route' or 'floating_rule'.")
 
+        group_name = object_names.resolve(self.db_path, "pfsense", group_name)
         with get_db(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT id FROM managed_devices WHERE hostname = ? AND device_type = 'pfsense'",
@@ -48,9 +61,10 @@ class DeviceManager:
 
             conn.execute(
                 """INSERT INTO managed_devices
-                   (hostname, device_type, web_username, web_password, block_method, friendly_name)
-                   VALUES (?, 'pfsense', ?, ?, ?, ?)""",
-                (hostname, username, password, block_method, friendly_name),
+                   (hostname, device_type, web_username, web_password, block_method, friendly_name,
+                    group_name)
+                   VALUES (?, 'pfsense', ?, ?, ?, ?, ?)""",
+                (hostname, username, password, block_method, friendly_name, group_name),
             )
             row = conn.execute(
                 "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
@@ -99,7 +113,7 @@ class DeviceManager:
 
     def add_cisco_ios(self, hostname: str, port: int, username: str,
                       password: str, enable_password: str,
-                      acl_name: str = "SOC_BLOCKLIST",
+                      acl_name: str = "",
                       friendly_name: str = "") -> Dict:
         """Register a new Cisco IOS router device.
 
@@ -109,7 +123,7 @@ class DeviceManager:
             username: SSH username.
             password: SSH password.
             enable_password: Privileged EXEC mode password.
-            acl_name: Name of the ACL to manage, defaults to SOC_BLOCKLIST.
+            acl_name: Name of the ACL to manage, defaults to the default Object_Name.
             friendly_name: User-friendly display name.
 
         Returns:
@@ -130,6 +144,7 @@ class DeviceManager:
         if missing:
             raise ValueError(f"Missing required fields: {', '.join(missing)}")
 
+        acl_name = object_names.resolve(self.db_path, "cisco_ios", acl_name)
         with get_db(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT id FROM managed_devices WHERE hostname = ? AND device_type = 'cisco_ios'",
@@ -152,7 +167,7 @@ class DeviceManager:
 
     def add_cisco_asa(self, hostname: str, port: int, username: str,
                       password: str, enable_password: str,
-                      object_group_name: str = "SOC_BLOCKLIST",
+                      object_group_name: str = "",
                       friendly_name: str = "") -> Dict:
         """Register a new Cisco ASA firewall device.
 
@@ -162,7 +177,7 @@ class DeviceManager:
             username: SSH username.
             password: SSH password.
             enable_password: Privileged EXEC mode password.
-            object_group_name: Name of the object group to manage, defaults to SOC_BLOCKLIST.
+            object_group_name: Name of the object group to manage, defaults to the default Object_Name.
             friendly_name: User-friendly display name.
 
         Returns:
@@ -183,6 +198,7 @@ class DeviceManager:
         if missing:
             raise ValueError(f"Missing required fields: {', '.join(missing)}")
 
+        object_group_name = object_names.resolve(self.db_path, "cisco_asa", object_group_name)
         with get_db(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT id FROM managed_devices WHERE hostname = ? AND device_type = 'cisco_asa'",
@@ -205,7 +221,7 @@ class DeviceManager:
 
     def add_fortinet(self, hostname: str, port: int = 22, username: str = "",
                      password: str = "",
-                     address_group_name: str = "SOC_BLOCKLIST",
+                     address_group_name: str = "",
                      friendly_name: str = "",
                      connection_protocol: str = "ssh",
                      api_key: str = "",
@@ -217,7 +233,7 @@ class DeviceManager:
             port: SSH port (used when connection_protocol is 'ssh').
             username: SSH username (used when connection_protocol is 'ssh').
             password: SSH password (used when connection_protocol is 'ssh').
-            address_group_name: Name of the address group to manage, defaults to SOC_BLOCKLIST.
+            address_group_name: Name of the address group to manage, defaults to the default Object_Name.
             friendly_name: User-friendly display name.
             connection_protocol: 'ssh' or 'https' (default 'ssh').
             api_key: FortiOS REST API key (required when connection_protocol is 'https').
@@ -243,6 +259,7 @@ class DeviceManager:
         if missing:
             raise ValueError(f"Missing required fields: {', '.join(missing)}")
 
+        address_group_name = object_names.resolve(self.db_path, "fortinet", address_group_name)
         with get_db(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT id FROM managed_devices WHERE hostname = ? AND device_type = 'fortinet'",
@@ -270,7 +287,7 @@ class DeviceManager:
 
     def add_palo_alto(self, hostname: str, port: int = 22, username: str = "",
                       password: str = "",
-                      address_group_name: str = "SOC_BLOCKLIST",
+                      address_group_name: str = "",
                       friendly_name: str = "",
                       connection_protocol: str = "ssh",
                       api_key: str = "",
@@ -282,7 +299,7 @@ class DeviceManager:
             port: SSH port (used when connection_protocol is 'ssh').
             username: SSH username (used when connection_protocol is 'ssh').
             password: SSH password (used when connection_protocol is 'ssh').
-            address_group_name: Name of the address group to manage, defaults to SOC_BLOCKLIST.
+            address_group_name: Name of the address group to manage, defaults to the default Object_Name.
             friendly_name: User-friendly display name.
             connection_protocol: 'ssh' or 'https' (default 'ssh').
             api_key: PAN-OS API key (required when connection_protocol is 'https').
@@ -308,6 +325,7 @@ class DeviceManager:
         if missing:
             raise ValueError(f"Missing required fields: {', '.join(missing)}")
 
+        address_group_name = object_names.resolve(self.db_path, "palo_alto", address_group_name)
         with get_db(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT id FROM managed_devices WHERE hostname = ? AND device_type = 'palo_alto'",
@@ -335,7 +353,7 @@ class DeviceManager:
 
     def add_unifi(self, hostname: str, api_port: int, username: str,
                   password: str,
-                  network_list_name: str = "SOC_BLOCKLIST",
+                  network_list_name: str = "",
                   friendly_name: str = "") -> Dict:
         """Register a new UniFi firewall device.
 
@@ -344,7 +362,7 @@ class DeviceManager:
             api_port: API port for the UniFi controller.
             username: API username (stored in ssh_username column).
             password: API password (stored in ssh_password column).
-            network_list_name: Name of the Network List to manage, defaults to SOC_BLOCKLIST.
+            network_list_name: Name of the Network List to manage, defaults to the default Object_Name.
             friendly_name: User-friendly display name.
 
         Returns:
@@ -363,6 +381,7 @@ class DeviceManager:
         if missing:
             raise ValueError(f"Missing required fields: {', '.join(missing)}")
 
+        network_list_name = object_names.resolve(self.db_path, "unifi", network_list_name)
         with get_db(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT id FROM managed_devices WHERE hostname = ? AND device_type = 'unifi'",
@@ -398,7 +417,7 @@ class DeviceManager:
             access_key: AWS access key.
             secret_key: AWS secret access key.
             region: AWS region.
-            ip_set_name: Name of the WAF IP set.
+            ip_set_name: Base name of the IP sets, the default Object_Name if empty.
             ip_set_scope: REGIONAL or CLOUDFRONT.
             friendly_name: User-friendly display name.
             ipv4_ip_set_name: Explicit IPv4 IP set name. Defaults to
@@ -413,15 +432,20 @@ class DeviceManager:
             ValueError: If required fields are missing or device already exists.
         """
         required = {"hostname": hostname, "access_key": access_key,
-                     "secret_key": secret_key, "region": region,
-                     "ip_set_name": ip_set_name}
+                     "secret_key": secret_key, "region": region}
         missing = [k for k, v in required.items() if not v or not str(v).strip()]
         if missing:
             raise ValueError(f"Missing required fields: {', '.join(missing)}")
 
+        ip_set_name = object_names.resolve(self.db_path, "aws_waf", ip_set_name)
+        explicit = [(n or "").strip() for n in (ipv4_ip_set_name, ipv6_ip_set_name)]
+        for name in filter(None, explicit):
+            error = object_names.validate("aws_waf", name, suffixed=False)
+            if error:
+                raise ValueError(error)
         # Auto-generate suffixed names when not explicitly provided
-        ipv4_name = ipv4_ip_set_name.strip() if ipv4_ip_set_name else f"{ip_set_name}-ipv4"
-        ipv6_name = ipv6_ip_set_name.strip() if ipv6_ip_set_name else f"{ip_set_name}-ipv6"
+        ipv4_name = explicit[0] or f"{ip_set_name}-ipv4"
+        ipv6_name = explicit[1] or f"{ip_set_name}-ipv6"
 
         with get_db(self.db_path) as conn:
             existing = conn.execute(
@@ -605,7 +629,7 @@ class DeviceManager:
 
     def add_juniper_srx(self, hostname: str, port: int, username: str,
                         password: str,
-                        address_group_name: str = "SOC_BLOCKLIST",
+                        address_group_name: str = "",
                         block_method: str = "address_group",
                         friendly_name: str = "") -> Dict:
         """Register a new Juniper SRX firewall device.
@@ -615,7 +639,7 @@ class DeviceManager:
             port: SSH port.
             username: SSH username.
             password: SSH password.
-            address_group_name: Name of the address group to manage, defaults to SOC_BLOCKLIST.
+            address_group_name: Name of the address group to manage, defaults to the default Object_Name.
             block_method: 'address_group' or 'null_route'.
             friendly_name: User-friendly display name.
 
@@ -638,6 +662,7 @@ class DeviceManager:
         if block_method not in ("address_group", "null_route"):
             raise ValueError(f"Invalid block_method '{block_method}'. Must be 'address_group' or 'null_route'.")
 
+        address_group_name = object_names.resolve(self.db_path, "juniper_srx", address_group_name)
         with get_db(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT id FROM managed_devices WHERE hostname = ? AND device_type = 'juniper_srx'",
@@ -660,7 +685,7 @@ class DeviceManager:
 
     def add_juniper_mx(self, hostname: str, port: int, username: str,
                        password: str,
-                       address_group_name: str = "SOC_BLOCKLIST",
+                       address_group_name: str = "",
                        block_method: str = "address_group",
                        friendly_name: str = "") -> Dict:
         """Register a new Juniper MX router device.
@@ -670,7 +695,7 @@ class DeviceManager:
             port: SSH port.
             username: SSH username.
             password: SSH password.
-            address_group_name: Name of the address group to manage, defaults to SOC_BLOCKLIST.
+            address_group_name: Name of the address group to manage, defaults to the default Object_Name.
             block_method: 'address_group' or 'null_route'.
             friendly_name: User-friendly display name.
 
@@ -693,6 +718,7 @@ class DeviceManager:
         if block_method not in ("address_group", "null_route"):
             raise ValueError(f"Invalid block_method '{block_method}'. Must be 'address_group' or 'null_route'.")
 
+        address_group_name = object_names.resolve(self.db_path, "juniper_mx", address_group_name)
         with get_db(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT id FROM managed_devices WHERE hostname = ? AND device_type = 'juniper_mx'",
@@ -716,7 +742,7 @@ class DeviceManager:
     def add_checkpoint(self, hostname: str, api_port: int = 443,
                        username: str = "", password: str = "",
                        domain: str = "",
-                       object_group_name: str = "SOC_BLOCKLIST",
+                       object_group_name: str = "",
                        friendly_name: str = "") -> Dict:
         """Register a new Check Point firewall device.
 
@@ -726,7 +752,7 @@ class DeviceManager:
             username: Management API username (stored in ssh_username column).
             password: Management API password (stored in ssh_password column).
             domain: Optional domain for multi-domain server environments.
-            object_group_name: Name of the network group to manage, defaults to SOC_BLOCKLIST.
+            object_group_name: Name of the network group to manage, defaults to the default Object_Name.
             friendly_name: User-friendly display name.
 
         Returns:
@@ -745,6 +771,7 @@ class DeviceManager:
         if missing:
             raise ValueError(f"Missing required fields: {', '.join(missing)}")
 
+        object_group_name = object_names.resolve(self.db_path, "checkpoint", object_group_name)
         with get_db(self.db_path) as conn:
             existing = conn.execute(
                 "SELECT id FROM managed_devices WHERE hostname = ? AND device_type = 'checkpoint'",
@@ -789,7 +816,8 @@ class DeviceManager:
             "friendly_name", "ssh_key", "sudo_password",
             "enable_password", "group_name", "api_port",
             "cloud_credentials", "cloud_region", "cloud_resource_id",
-            "verify_identity", "ssh_legacy",
+            "verify_identity", "ssh_legacy", "ipv4_group_name", "ipv6_group_name",
+            "connection_protocol",
         }
         invalid = set(kwargs.keys()) - allowed
         if invalid:
@@ -805,6 +833,15 @@ class DeviceManager:
         if not kwargs:
             raise ValueError("No fields provided to update.")
 
+        self._check_changed_names(device_id, kwargs)
+        if "connection_protocol" in kwargs:
+            self._check_protocol_change(device_id, kwargs)
+
+        # A name that renames an object on the device is stored by the rename
+        renamed = self._take_rename(device_id, kwargs)
+        if renamed and not kwargs:
+            kwargs = {"group_name": self._stored(device_id)["group_name"]}
+
         set_clause = ", ".join(f"{k} = ?" for k in kwargs)
         values = list(kwargs.values()) + [device_id]
 
@@ -819,7 +856,95 @@ class DeviceManager:
             row = conn.execute(
                 "SELECT * FROM managed_devices WHERE id = ?", (device_id,)
             ).fetchone()
-            return dict(row)
+            updated = dict(row)
+        if renamed:
+            ok, message = object_rename.rename(self.db_path, device_id, renamed)
+            updated = {**self._stored(device_id), "rename_notice": (ok, message)}
+        return updated
+
+    def merge_cloud_credentials(self, device_id: int, changes: Dict) -> Optional[str]:
+        """Return a cloud device's credentials JSON with *changes* applied.
+
+        Blank values keep what is stored. Returns None if every value is blank.
+        The values are secrets: never log the arguments or the result.
+        """
+        device = self._stored(device_id)
+        allowed = CLOUD_CREDENTIAL_KEYS[device["device_type"]]
+        # A browser sends the line breaks of a pasted key as CRLF
+        changes = {k: v.replace("\r\n", "\n").strip()
+                   for k, v in changes.items() if k in allowed and v.strip()}
+        if not changes:
+            return None
+        return json.dumps({**json.loads(device["cloud_credentials"] or "{}"), **changes})
+
+    def _stored(self, device_id: int) -> Dict:
+        with get_db(self.db_path) as conn:
+            return dict(conn.execute(
+                "SELECT * FROM managed_devices WHERE id = ?", (device_id,)
+            ).fetchone())
+
+    def _take_rename(self, device_id: int, fields: Dict) -> Dict:
+        """Remove from *fields*, and return, the names that need a rename.
+
+        The other fields are stored first, so the rename connects with them.
+        """
+        with get_db(self.db_path) as conn:
+            device = conn.execute(
+                "SELECT * FROM managed_devices WHERE id = ?", (device_id,)
+            ).fetchone()
+        if device is None:
+            return {}
+        device = dict(device)
+        names = {f: fields[f] for f in object_rename.name_fields(device["device_type"])
+                 if f in fields and fields[f] != device[f]}
+        method = fields.get("block_method", device["block_method"])
+        if not object_rename.needed({**device, "block_method": method}, names):
+            return {}
+        for field in names:
+            del fields[field]
+        return names
+
+    def _check_changed_names(self, device_id: int, fields: Dict) -> None:
+        """Raise ValueError if a changed Object_Name breaks its device type's rule.
+
+        Unchanged names are accepted, including ones stored before the rules.
+        """
+        with get_db(self.db_path) as conn:
+            device = conn.execute(
+                "SELECT * FROM managed_devices WHERE id = ?", (device_id,)
+            ).fetchone()
+        if device is None:
+            return
+        kind = device["device_type"]
+        if kind == "aws_waf":
+            checks = (("cloud_resource_id", True), ("ipv4_group_name", False),
+                      ("ipv6_group_name", False))
+        else:
+            checks = (("group_name", True),)
+        for field, suffixed in checks:
+            if field in fields and fields[field] != device[field]:
+                error = object_names.validate(kind, fields[field], suffixed=suffixed)
+                if error:
+                    raise ValueError(error)
+
+    def _check_protocol_change(self, device_id: int, fields: Dict) -> None:
+        """Raise ValueError if the device cannot connect with its new protocol."""
+        protocol = fields["connection_protocol"]
+        if protocol not in ("ssh", "https"):
+            raise ValueError(f"Invalid connection protocol: {protocol}. Must be 'ssh' or 'https'.")
+        with get_db(self.db_path) as conn:
+            device = conn.execute(
+                "SELECT * FROM managed_devices WHERE id = ?", (device_id,)
+            ).fetchone()
+        if device is None or protocol == (device["connection_protocol"] or "ssh"):
+            return
+        merged = {**dict(device), **fields}
+        if protocol == "https":
+            if not json.loads(merged["cloud_credentials"] or "{}").get("api_key"):
+                raise ValueError("HTTPS needs an API key and this device has none. "
+                                 "Remove the device and add it again with HTTPS.")
+        elif not (merged["ssh_username"] and merged["ssh_password"]):
+            raise ValueError("Enter the SSH username and password to switch to SSH.")
 
     def remove_device(self, device_id: int, cleanup: bool = True) -> Optional[Dict]:
         """Remove a device from the registry.

@@ -13,10 +13,11 @@ import time
 from urllib.parse import urlparse
 
 from database import get_db
+from services import settings
 from services.blocklist_service import BlocklistService
 from services.diff_sync_engine import DiffSyncEngine
 from services.feed_parser import FeedParser
-from services.feed_types import FeedFetchError
+from services.feed_types import FeedFetchError, SyncResult
 from services.rules_engine import RulesEngine, _write_audit_log
 
 logger = logging.getLogger(__name__)
@@ -243,7 +244,9 @@ class FeedManager:
         """Delete feed, remove exclusive IPs, clean up feed_entries.
 
         Removes the feed record, all associated feed_entry records, and
-        enqueues bulk remove operations for IPs exclusive to this feed.
+        enqueues bulk remove operations for IPs no other source holds. If an
+        unblock fails, the feed is still deleted; its IPs stay in the blocklist
+        and the error is logged and audited.
 
         Args:
             feed_id: The database ID of the feed to delete.
@@ -264,25 +267,11 @@ class FeedManager:
             except Exception as e:
                 logger.warning("Failed to cancel scheduled job for feed %d: %s", feed_id, e)
 
-        # Get current IPs for this feed and find exclusive ones
-        previous_ips = self.diff_sync_engine._get_previous_ips(feed_id)
-        exclusive_ips = [
-            ip for ip in previous_ips
-            if self.diff_sync_engine._is_ip_exclusive_to_feed(ip, feed_id)
-        ]
-
-        # Bulk remove exclusive IPs via RulesEngine if available
-        removal_errors = 0
-        if exclusive_ips and self.diff_sync_engine.rules_engine:
-            added_by = f"feed:{feed_name}"
-            sorted_ips = sorted(exclusive_ips)
-            for i in range(0, len(sorted_ips), DiffSyncEngine.CHUNK_SIZE):
-                chunk = sorted_ips[i : i + DiffSyncEngine.CHUNK_SIZE]
-                try:
-                    self.diff_sync_engine.rules_engine.process_unblock(chunk, added_by)
-                except Exception as e:
-                    removal_errors += 1
-                    logger.error("Error removing chunk of %d IPs for deleted feed '%s': %s", len(chunk), feed_name, e)
+        # Unblock the IPs no other source holds
+        sync = SyncResult(ips_added=0, ips_removed=0, duration_seconds=0.0)
+        failures = self.diff_sync_engine.release(
+            feed_id, feed_name, self.diff_sync_engine._get_previous_ips(feed_id), sync
+        )
 
         # Remove feed_entries and feed record regardless of unblock failures
         with get_db(self.db_path) as conn:
@@ -296,13 +285,14 @@ class FeedManager:
             details={
                 "feed_id": feed_id,
                 "name": feed_name,
-                "exclusive_ips_removed": len(exclusive_ips),
-                "removal_errors": removal_errors,
+                "exclusive_ips_removed": sync.ips_removed,
+                "removal_errors": len(failures),
+                "errors": failures,
             },
         )
 
         logger.info("Deleted feed '%s' (id=%d), removed %d exclusive IPs, %d removal errors",
-                     feed_name, feed_id, len(exclusive_ips), removal_errors)
+                     feed_name, feed_id, sync.ips_removed, len(failures))
 
     def get_feed(self, feed_id: int) -> dict:
         """Get a single feed by ID.
@@ -424,7 +414,9 @@ class FeedManager:
                 )
 
             # IP count warning (Requirements 1.1, 1.2, 1.3, 1.5)
-            ip_count_warning = parse_result.valid_count > 500
+            with get_db(self.db_path) as conn:
+                threshold = settings.read_setting(conn, "feed_warning_threshold")
+            ip_count_warning = parse_result.valid_count > threshold
             ip_count_warning_message = None
             if ip_count_warning:
                 ip_count_warning_message = (
@@ -433,14 +425,15 @@ class FeedManager:
                     f"object-group and proceeding may cause instability."
                 )
                 logger.warning(
-                    "Feed '%s' contains %d IPs, exceeding the 500 IP threshold",
+                    "Feed '%s' contains %d IPs, exceeding the %d IP threshold",
                     feed_name,
                     parse_result.valid_count,
+                    threshold,
                 )
                 _write_audit_log(
                     self.db_path,
                     event_type="feed_ip_count_warning",
-                    action=f"Feed '{feed_name}' contains {parse_result.valid_count} IPs (exceeds 500 threshold)",
+                    action=f"Feed '{feed_name}' contains {parse_result.valid_count} IPs (exceeds {threshold} threshold)",
                     details={
                         "feed_id": feed_id,
                         "feed_name": feed_name,

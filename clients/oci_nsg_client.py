@@ -1,8 +1,9 @@
-"""OCI NSG device client for managing IP blocking via Network Security Group rules.
+"""OCI NSG device client.
 
-Uses the OCI Python SDK ``VirtualNetworkClient`` to create/remove inbound deny
-rules on an OCI NSG. SOC-managed rules are identified by the description tag
-``SOC IP Blocker``.
+OCI Network Security Group rules describe allowed traffic only, so this device
+type cannot block an IP and every add fails. The client still removes the rules
+that earlier versions created, identified by the description tag
+``SOC IP Blocker``, using the OCI Python SDK ``VirtualNetworkClient``.
 
 Adding this client requires:
 1. oci SDK installed (``pip install oci``)
@@ -15,14 +16,13 @@ import time
 from typing import Dict, List, Optional
 
 import oci
-from oci.exceptions import ServiceError, ConnectTimeout
+from oci.exceptions import ServiceError
 
-from clients.base_client import BaseDeviceClient
+from clients.base_client import BaseDeviceClient, ProbeResult
+from clients.cloud_errors import CALL_LEVEL, device_error, probe_cloud
+from clients.errors import DeviceError
 
 logger = logging.getLogger(__name__)
-
-# OCI NSG default security rule limit
-DEFAULT_RULE_LIMIT = 200
 
 # Description tag used to identify SOC-managed rules
 SOC_DESCRIPTION = "SOC IP Blocker"
@@ -32,16 +32,41 @@ MAX_RETRIES = 3
 RETRY_DELAYS = [1, 2, 4]  # seconds
 
 
-class OciNsgError(Exception):
-    """Raised on OCI NSG API errors."""
+ADD_UNSUPPORTED = (
+    "OCI NSG security rules can only allow traffic and cannot deny it, so this "
+    "device cannot block IPs. Nothing was changed. Rules added by an earlier "
+    "version allow the listed addresses; unblock them or run cleanup."
+)
+
+
+def _kind(exc: Exception) -> str:
+    """The failure kind of an OCI SDK error."""
+    if isinstance(exc, DeviceError):
+        return exc.kind
+    if isinstance(exc, ServiceError):
+        if exc.status in (401, 403):
+            return "auth"
+        if exc.status == 404:  # NotAuthorizedOrNotFound
+            return "config"
+        return "rejected"
+    if isinstance(exc, oci.exceptions.ConnectTimeout):
+        return "unreachable"
+    if isinstance(exc, oci.exceptions.RequestException):
+        # Wraps the exception of the SDK's own copy of requests
+        inner = type(exc.args[0]).__name__ if exc.args else ""
+        if "SSL" in inner:
+            return "config"
+        return "timeout" if "ReadTimeout" in inner else "unreachable"
+    if isinstance(exc, oci.exceptions.ClientError):  # bad key or config
+        return "config"
+    return "rejected"
 
 
 class OciNsgClient(BaseDeviceClient):
-    """Manage IP blocking via OCI Network Security Group security rules.
+    """Remove SOC-managed OCI Network Security Group rules.
 
-    Creates inbound deny-all rules for each blocked IP address. Rules are
-    tagged with the description ``SOC IP Blocker`` for identification and
-    cleanup. Supports both IPv4 and IPv6 addresses.
+    Adds are refused, because NSG rules cannot deny traffic. Supports both
+    IPv4 and IPv6 addresses.
     """
 
     def __init__(self, tenancy_ocid: str, user_ocid: str,
@@ -67,7 +92,12 @@ class OciNsgClient(BaseDeviceClient):
             "fingerprint": fingerprint,
             "region": region,
         }
-        self.vn_client = oci.core.VirtualNetworkClient(config)
+        try:
+            self.vn_client = oci.core.VirtualNetworkClient(config)
+        except (TypeError, ValueError, oci.exceptions.ClientError) as exc:
+            raise DeviceError(
+                "config", "Invalid stored OCI credentials or settings: "
+                          f"{type(exc).__name__}") from exc
         logger.info("OciNsgClient initialised for NSG %s in %s",
                      nsg_ocid, region)
 
@@ -139,26 +169,27 @@ class OciNsgClient(BaseDeviceClient):
             The NSG response object.
 
         Raises:
-            OciNsgError: If the NSG is not found.
+            ServiceError: If the NSG cannot be read.
         """
-        try:
-            response = self._api_call_with_retry(
-                self.vn_client.get_network_security_group,
-                self.nsg_ocid,
-            )
-            return response.data
-        except ServiceError as exc:
-            raise OciNsgError(
-                f"NSG {self.nsg_ocid} not found: {exc}"
-            ) from exc
-
-    def _get_existing_rules(self) -> list:
-        """Return the current security rules on the NSG."""
         response = self._api_call_with_retry(
-            self.vn_client.list_network_security_group_security_rules,
+            self.vn_client.get_network_security_group,
             self.nsg_ocid,
         )
-        return list(response.data or [])
+        return response.data
+
+    def _get_existing_rules(self) -> list:
+        """Return the current security rules on the NSG, from every page."""
+        rules, kwargs = [], {}
+        while True:
+            response = self._api_call_with_retry(
+                self.vn_client.list_network_security_group_security_rules,
+                self.nsg_ocid, **kwargs,
+            )
+            rules.extend(response.data or [])
+            page = getattr(response, "next_page", None)
+            if not page:
+                return rules
+            kwargs = {"page": page}
 
     def _soc_managed_rules(self, rules: list) -> list:
         """Filter rules to only SOC-managed rules (by description tag)."""
@@ -189,108 +220,19 @@ class OciNsgClient(BaseDeviceClient):
                     return rule
         return None
 
-    def _count_rules(self, rules: list) -> int:
-        """Count total security rules on the NSG."""
-        return len(rules)
-
     # ------------------------------------------------------------------
     # Public interface
     # ------------------------------------------------------------------
 
     def add_rules_bulk(self, ip_addresses: List[str]) -> Dict:
-        """Create NSG inbound deny rules for each IP address.
+        """Refuse to add rules: an NSG rule would allow the IP.
 
-        Each rule is tagged with the description ``SOC IP Blocker`` for
-        identification. Skips IPs that already have a deny rule. Respects
-        the OCI NSG rule limit (200 rules by default).
-
-        Args:
-            ip_addresses: List of IPv4/IPv6 addresses to block.
-
-        Returns:
-            Dict with ``success``, ``failed``, and ``skipped`` lists.
+        Raises:
+            DeviceError: ``config``, without calling the API.
         """
-        results: Dict = {"success": [], "failed": [], "skipped": []}
         if not ip_addresses:
-            return results
-
-        try:
-            rules = self._get_existing_rules()
-        except Exception as exc:
-            logger.error("Failed to list NSG rules for %s: %s",
-                         self.nsg_ocid, exc)
-            for ip in ip_addresses:
-                results["failed"].append({"ip": ip, "error": str(exc)})
-            return results
-
-        for ip in ip_addresses:
-            cidr = self._to_cidr(ip)
-            is_v6 = self._is_ipv6(ip)
-
-            # Skip already-blocked
-            existing = self._find_rule_for_ip(rules, cidr, is_v6)
-            if existing is not None:
-                results["skipped"].append(ip)
-                continue
-
-            # Capacity check
-            rule_count = self._count_rules(rules)
-            if rule_count >= DEFAULT_RULE_LIMIT:
-                logger.warning(
-                    "NSG %s capacity limit reached: %d/%d rules",
-                    self.nsg_ocid, rule_count, DEFAULT_RULE_LIMIT,
-                )
-                results["failed"].append({
-                    "ip": ip,
-                    "error": f"Capacity limit reached: "
-                             f"{rule_count}/{DEFAULT_RULE_LIMIT} rules",
-                })
-                continue
-
-            try:
-                rule_details = oci.core.models.AddSecurityRuleDetails(
-                    direction="INGRESS",
-                    protocol="all",
-                    source=cidr,
-                    source_type="CIDR_BLOCK",
-                    is_stateless=True,
-                    description=f"{SOC_DESCRIPTION} - block {ip}",
-                )
-
-                add_details = oci.core.models.AddNetworkSecurityGroupSecurityRulesDetails(
-                    security_rules=[rule_details],
-                )
-
-                self._api_call_with_retry(
-                    self.vn_client.add_network_security_group_security_rules,
-                    self.nsg_ocid,
-                    add_details,
-                )
-                results["success"].append(ip)
-                # Add a synthetic rule so subsequent IPs see updated state
-                synthetic = type("Rule", (), {
-                    "description": f"{SOC_DESCRIPTION} - block {ip}",
-                    "direction": "INGRESS",
-                    "source": cidr,
-                    "source_type": "CIDR_BLOCK",
-                    "id": f"synthetic-{ip}",
-                })()
-                rules.append(synthetic)
-
-            except Exception as exc:
-                logger.error(
-                    "Failed to add NSG deny rule for %s: %s", ip, exc,
-                )
-                results["failed"].append({"ip": ip, "error": str(exc)})
-
-        added = len(results["success"])
-        skipped = len(results["skipped"])
-        failed = len(results["failed"])
-        logger.info(
-            "Bulk NSG add on %s: %d added, %d skipped, %d failed",
-            self.nsg_ocid, added, skipped, failed,
-        )
-        return results
+            return {"success": [], "failed": [], "skipped": []}
+        raise DeviceError("config", ADD_UNSUPPORTED)
 
     def remove_rules_bulk(self, ip_addresses: List[str]) -> Dict:
         """Remove NSG inbound deny rules for each IP address.
@@ -302,6 +244,9 @@ class OciNsgClient(BaseDeviceClient):
 
         Returns:
             Dict with ``success``, ``failed``, and ``skipped`` lists.
+
+        Raises:
+            DeviceError: If the call as a whole failed.
         """
         results: Dict = {"success": [], "failed": [], "skipped": []}
         if not ip_addresses:
@@ -312,9 +257,9 @@ class OciNsgClient(BaseDeviceClient):
         except Exception as exc:
             logger.error("Failed to list NSG rules for %s: %s",
                          self.nsg_ocid, exc)
-            for ip in ip_addresses:
-                results["failed"].append({"ip": ip, "error": str(exc)})
-            return results
+            raise device_error(
+                _kind(exc), f"Failed to list NSG rules: {exc}",
+                results) from exc
 
         for ip in ip_addresses:
             cidr = self._to_cidr(ip)
@@ -350,6 +295,11 @@ class OciNsgClient(BaseDeviceClient):
                 logger.error(
                     "Failed to remove NSG deny rule for %s: %s", ip, exc,
                 )
+                kind = _kind(exc)
+                if kind in CALL_LEVEL:
+                    raise device_error(
+                        kind, f"Failed to remove NSG rule: {exc}",
+                        results) from exc
                 results["failed"].append({"ip": ip, "error": str(exc)})
 
         removed = len(results["success"])
@@ -372,6 +322,10 @@ class OciNsgClient(BaseDeviceClient):
             return True
         except Exception:
             return False
+
+    def probe(self) -> ProbeResult:
+        """Read the NSG and say why that failed, if it did."""
+        return probe_cloud(self._get_nsg, _kind)
 
     def cleanup(self) -> bool:
         """Remove all SOC-managed deny rules from the NSG.

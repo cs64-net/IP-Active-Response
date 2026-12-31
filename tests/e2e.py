@@ -59,12 +59,12 @@ def verify():
     time.sleep(15)
     instance = json.load(open("/out/e2e.id"))
     print("connected:", s.get(f"{APP}/honeypot/instances/{instance}/status").json()["connected"])
-    for item in s.get(f"{APP}/api/dashboard/honeypot").json()["blocked"]:
+    for item in s.get(f"{APP}/api/dashboard/honeypot").json()["items"]:
         print("honeypot tab:", item["ip_address"], item["honeypots"], item["services"], item["detail"])
     data = s.get(f"{APP}/api/dashboard").json()
-    for entry in data["blocklist"]:
+    for entry in data["items"]:
         print("blocked:", entry["ip_address"], entry["added_by"],
-              [p["status"] + " " + (p["error_message"] or "") for p in entry["push_statuses"]])
+              [p["status"] + " " + (p["error_message"] or "") for p in entry["push_status"].get("badges", [])])
     print("total blocked:", data["total_blocked"])
 
 

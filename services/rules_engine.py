@@ -8,26 +8,27 @@ import json
 import logging
 import threading
 import uuid
-from datetime import datetime, timedelta
+from contextlib import contextmanager
+from datetime import timedelta
 from typing import Dict, List, Optional
 
 from database import get_db
+from services import clock, device_records, lockout, op_queue, pending_work, settings
 from services.blocklist_service import BlocklistService
 from services.device_manager import DeviceManager
+from services.op_queue import UNFINISHED as _UNFINISHED
+from services.source_ownership import held_elsewhere
 
 logger = logging.getLogger(__name__)
 
-# Maximum IPs per operation for capacity-limited device types.
-# Matches DEVICE_BATCH_SIZE in push_orchestrator.py — operations are
-# split at creation time so each queue entry is a manageable chunk
-# that the device can actually apply in one go.
-OPERATION_BATCH_SIZE = {
-    "aws_waf": 500,
-    "azure_nsg": 200,
-    "gcp_firewall": 200,
-    "oci_nsg": 50,
-}
-
+# Rows deleted per cleanup transaction
+CLEANUP_BATCH = 5000
+# Queue rows behind an active failure that excludes work (Requirements 10.1, 13.4)
+_EXCLUDING_ROWS = """(IFNULL(operation_id, ''), device_id, action) NOT IN (
+    SELECT IFNULL(operation_id, ''), device_id, action FROM failed_items
+    WHERE resolved_at IS NULL AND dismissed_at IS NULL
+      AND (kind IN ('auth', 'config', 'capacity')
+           OR (kind = 'cancelled' AND action = 'add')))"""
 
 def _write_audit_log(db_path, event_type, action, user=None, target_ips=None,
                      device_id=None, operation_id=None, details=None):
@@ -40,7 +41,9 @@ def _write_audit_log(db_path, event_type, action, user=None, target_ips=None,
         action: Human-readable description of the action.
         user: Requesting user (None for system events).
         target_ips: List of affected IP addresses (will be JSON-serialized).
-        device_id: ID of the managed device involved (optional).
+        device_id: ID of the managed device involved (optional). Stored as NULL
+            if the device no longer exists, so put it in details too when the
+            entry must keep it.
         operation_id: UUID string of the related operation (optional).
         details: Dict of extra context (will be JSON-serialized).
     """
@@ -52,7 +55,8 @@ def _write_audit_log(db_path, event_type, action, user=None, target_ips=None,
             conn.execute(
                 """INSERT INTO audit_log
                    (event_type, user, action, target_ips, device_id, operation_id, details)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?,
+                           (SELECT id FROM managed_devices WHERE id = ?), ?, ?)""",
                 (event_type, user, action, target_ips_json, device_id,
                  operation_id, details_json),
             )
@@ -61,12 +65,40 @@ def _write_audit_log(db_path, event_type, action, user=None, target_ips=None,
                          event_type, action)
 
 
+def _delete_in_batches(db_path, table, condition, cutoff) -> int:
+    """Delete the rows of *table* that match, one transaction per batch.
+
+    *table* and *condition* are constants of this module. *condition* takes the
+    cutoff time.
+
+    Returns:
+        Number of rows deleted.
+    """
+    deleted = 0
+    while True:
+        with get_db(db_path) as conn:
+            count = conn.execute(
+                f"""DELETE FROM {table} WHERE rowid IN
+                        (SELECT rowid FROM {table} WHERE {condition} LIMIT ?)""",
+                (cutoff, CLEANUP_BATCH),
+            ).rowcount
+        deleted += count
+        if count < CLEANUP_BATCH:
+            return deleted
+
+
 def cleanup_audit_log(db_path):
-    """Delete audit_log entries older than the configured retention period.
+    """Delete finished work and audit entries older than the retention period.
 
     Reads ``audit_retention_days`` from ``app_settings`` (default 90) and
-    removes all audit_log rows whose ``timestamp`` is older than
-    ``utcnow() - retention_days``.
+    removes, in batches:
+
+    - ``completed``, ``cancelled`` and terminal ``failed`` queue rows
+    - resolved failed items
+    - audit_log rows
+
+    Unfinished rows, queue rows with an active failure that excludes work,
+    unresolved failed items and device records are kept.
 
     Args:
         db_path: Path to the SQLite database file.
@@ -75,22 +107,22 @@ def cleanup_audit_log(db_path):
         int: Number of deleted audit_log entries.
     """
     with get_db(db_path) as conn:
-        row = conn.execute(
-            "SELECT audit_retention_days FROM app_settings LIMIT 1"
-        ).fetchone()
-        retention_days = row["audit_retention_days"] if row else 90
+        retention_days = settings.read_setting(conn, "audit_retention_days")
 
-    cutoff = datetime.utcnow() - timedelta(days=retention_days)
+    cutoff = clock.now() - timedelta(days=retention_days)
     cutoff_str = cutoff.strftime("%Y-%m-%d %H:%M:%S")
 
-    with get_db(db_path) as conn:
-        cursor = conn.execute(
-            "DELETE FROM audit_log WHERE timestamp < ?", (cutoff_str,)
-        )
-        deleted = cursor.rowcount
+    rows = _delete_in_batches(
+        db_path, "operation_queue",
+        f"NOT {_UNFINISHED} AND COALESCE(completed_at, started_at, created_at) < ?"
+        f" AND {_EXCLUDING_ROWS}",
+        cutoff_str)
+    items = _delete_in_batches(db_path, "failed_items", "resolved_at < ?", cutoff_str)
+    deleted = _delete_in_batches(db_path, "audit_log", "timestamp < ?", cutoff_str)
 
-    logger.info("Audit log cleanup: deleted %d entries older than %s (retention=%d days)",
-                deleted, cutoff_str, retention_days)
+    logger.info("Cleanup: deleted %d audit entries, %d queue rows and %d failed items "
+                "older than %s (retention=%d days)",
+                deleted, rows, items, cutoff_str, retention_days)
     return deleted
 
 
@@ -154,13 +186,32 @@ class RulesEngine:
 
             return operations
 
+    @contextmanager
+    def _transaction(self):
+        """One write transaction for a blocklist or device change and its queue rows.
+
+        The write lock is taken before the first read, so what is queued matches
+        what was read.
+        """
+        with get_db(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    @staticmethod
+    def _device_ids(conn, include_decommissioning=True) -> List[int]:
+        sql = "SELECT id FROM managed_devices"
+        if not include_decommissioning:
+            sql += " WHERE IFNULL(decommissioning, 0) = 0"
+        return [row["id"] for row in conn.execute(sql + " ORDER BY id")]
+
     def process_block(self, ip_addresses: List[str], user: str, note: str = "",
-                      skip_invalid: bool = False) -> Dict:
+                      skip_invalid: bool = False, record=None) -> Dict:
         """Validate IPs, add to blocklist, enqueue operations for all devices.
 
-        Validates all IPs via BlocklistService.add_ips_bulk(), then computes
-        per-device operations and inserts them into the operation_queue with a
-        shared UUID operation_id. Returns immediately without device communication.
+        The blocklist entries, failed items and queue rows are written in one
+        transaction,
+        with a shared UUID operation_id. Devices being decommissioned get no
+        work. Returns immediately without device communication.
 
         Args:
             ip_addresses: List of IPv4/IPv6 addresses or CIDR notations to block.
@@ -168,247 +219,126 @@ class RulesEngine:
             note: Optional note for the blocklist entries.
             skip_invalid: If True, skip bad/protected/duplicate IPs instead of
                 rejecting the entire batch. Used by feed syncs.
+            record: Called with the connection before the commit, unless the
+                batch is rejected. A source writes its reference rows here, so
+                no removal by another source can fall between the two.
 
         Returns:
             Dict with "operation_id" (str), "ips_added" (list of IP strings),
-            and "errors" (list of error strings).
+            "ips_held" (listed IPs that now also carry a manual hold) and
+            "errors" (list of error strings).
         """
         operation_id = str(uuid.uuid4())
 
-        # Validate and add IPs to the blocklist
-        result = self.blocklist_service.add_ips_bulk(
-            ip_addresses, user, note, skip_invalid=skip_invalid
-        )
+        with self._transaction() as conn:
+            result = self.blocklist_service.add_ips_bulk(
+                ip_addresses, user, note, skip_invalid=skip_invalid, conn=conn
+            )
+            # A rejected batch adds nothing, so there is nothing to queue
+            added_ips = [entry["ip_address"] for entry in result["added"]]
+            held_ips = result["held"]
+            if record is not None and (skip_invalid or not result["errors"]):
+                record(conn)
+            if added_ips:
+                device_records.ip_blocked(conn, added_ips)
+                for device_id in self._device_ids(conn, include_decommissioning=False):
+                    op_queue.enqueue(conn, device_id, "add", added_ips, "api",
+                                     operation_id)
 
-        if result["errors"] and not skip_invalid:
-            return {
-                "operation_id": operation_id,
-                "ips_added": [],
-                "errors": result["errors"],
-            }
-
-        added_ips = [entry["ip_address"] for entry in result["added"]]
-        added_entries = result["added"]
-
-        if not added_ips:
-            return {
-                "operation_id": operation_id,
-                "ips_added": [],
-                "errors": result.get("errors", []),
-            }
-
-        # Get all managed devices
-        devices = self.device_manager.get_all_devices()
-
-        # Enqueue operations and create push_status records
-        with get_db(self.db_path) as conn:
-            for device in devices:
-                device_type = device.get("device_type", "")
-                batch_size = OPERATION_BATCH_SIZE.get(device_type, 0)
-
-                # Split into batched operations for capacity-limited devices
-                if batch_size and len(added_ips) > batch_size:
-                    for i in range(0, len(added_ips), batch_size):
-                        chunk = added_ips[i:i + batch_size]
-                        conn.execute(
-                            """INSERT INTO operation_queue
-                               (operation_id, device_id, action, ip_addresses, status, source)
-                               VALUES (?, ?, 'add', ?, 'pending', 'api')""",
-                            (operation_id, device["id"], json.dumps(chunk)),
-                        )
-                else:
-                    conn.execute(
-                        """INSERT INTO operation_queue
-                           (operation_id, device_id, action, ip_addresses, status, source)
-                           VALUES (?, ?, 'add', ?, 'pending', 'api')""",
-                        (operation_id, device["id"], json.dumps(added_ips)),
-                    )
-
-                # Create pending push_status records for each IP/device pair
-                for entry in added_entries:
-                    conn.execute(
-                        """INSERT OR IGNORE INTO push_statuses
-                           (block_entry_id, device_id, status)
-                           VALUES (?, ?, 'pending')""",
-                        (entry["id"], device["id"]),
-                    )
-
-        _write_audit_log(
-            self.db_path,
-            event_type="block",
-            action="block requested",
-            user=user,
-            target_ips=added_ips,
-            operation_id=operation_id,
-        )
+        if added_ips or held_ips:
+            _write_audit_log(
+                self.db_path,
+                event_type="block",
+                action="block requested",
+                user=user,
+                target_ips=added_ips + held_ips,
+                operation_id=operation_id,
+            )
 
         return {
             "operation_id": operation_id,
             "ips_added": added_ips,
-            "errors": result.get("errors", []),
+            "ips_held": held_ips,
+            "errors": result["errors"],
         }
 
-    def process_unblock(self, ip_addresses: List[str], user: str) -> Dict:
+    def process_unblock(self, ip_addresses: List[str], user: str,
+                        releasing=None) -> Dict:
         """Remove IPs from blocklist, enqueue removal operations for all devices.
 
-        Looks up block_entry IDs before removal (for push_status cleanup),
-        removes IPs via BlocklistService.remove_ips_bulk(), then enqueues
-        per-device removal operations. Returns immediately without device
+        The blocklist removal (which cascades to push_statuses) and the queue
+        rows are written in one transaction. Returns immediately without device
         communication.
 
         Args:
             ip_addresses: List of IPv4/IPv6 addresses or CIDR notations to unblock.
             user: Username of the person requesting the unblock.
+            releasing: ``(kind, id)`` of the source that is dropping the IPs
+                (see ``held_elsewhere``). IPs something else holds are then
+                left blocked, checked in the same transaction as the removal.
 
         Returns:
             Dict with "operation_id" (str), "ips_removed" (list of IP strings),
-            and "errors" (list of error strings).
+            "ips_held" (IPs left blocked for another source) and "errors" (list
+            of error strings).
         """
         operation_id = str(uuid.uuid4())
 
-        # Remove IPs from the blocklist atomically
-        result = self.blocklist_service.remove_ips_bulk(ip_addresses)
+        with self._transaction() as conn:
+            held = set()
+            if releasing:
+                held = held_elsewhere(conn, ip_addresses, excluding=releasing)
+            result = self.blocklist_service.remove_ips_bulk(
+                [ip for ip in ip_addresses if ip not in held], conn=conn)
+            removed_ips = result["removed"]
+            if removed_ips:
+                device_records.ip_unblocked(conn, removed_ips)
+                for device_id in self._device_ids(conn):
+                    op_queue.enqueue(conn, device_id, "remove", removed_ips, "api",
+                                     operation_id)
 
-        if result["errors"]:
-            return {
-                "operation_id": operation_id,
-                "ips_removed": [],
-                "errors": result["errors"],
-            }
-
-        removed_ips = result["removed"]
-
-        if not removed_ips:
-            return {
-                "operation_id": operation_id,
-                "ips_removed": [],
-                "errors": [],
-            }
-
-        # Get all managed devices
-        devices = self.device_manager.get_all_devices()
-
-        # Enqueue removal operations for each device
-        with get_db(self.db_path) as conn:
-            for device in devices:
-                device_type = device.get("device_type", "")
-                batch_size = OPERATION_BATCH_SIZE.get(device_type, 0)
-
-                if batch_size and len(removed_ips) > batch_size:
-                    for i in range(0, len(removed_ips), batch_size):
-                        chunk = removed_ips[i:i + batch_size]
-                        conn.execute(
-                            """INSERT INTO operation_queue
-                               (operation_id, device_id, action, ip_addresses, status, source)
-                               VALUES (?, ?, 'remove', ?, 'pending', 'api')""",
-                            (operation_id, device["id"], json.dumps(chunk)),
-                        )
-                else:
-                    conn.execute(
-                        """INSERT INTO operation_queue
-                           (operation_id, device_id, action, ip_addresses, status, source)
-                           VALUES (?, ?, 'remove', ?, 'pending', 'api')""",
-                        (operation_id, device["id"], json.dumps(removed_ips)),
-                    )
-
-        _write_audit_log(
-            self.db_path,
-            event_type="unblock",
-            action="unblock requested",
-            user=user,
-            target_ips=removed_ips,
-            operation_id=operation_id,
-        )
+        if removed_ips:
+            _write_audit_log(
+                self.db_path,
+                event_type="unblock",
+                action="unblock requested",
+                user=user,
+                target_ips=removed_ips,
+                operation_id=operation_id,
+            )
 
         return {
             "operation_id": operation_id,
             "ips_removed": removed_ips,
-            "errors": [],
+            "ips_held": sorted(held),
+            "errors": result["errors"],
         }
 
     def onboard_device(self, device_id: int) -> str:
-        """Enqueue full blocklist push for a newly added device.
+        """Enqueue the blocklist for a new device, or for a Sync of an existing one.
 
-        Retrieves all current block_entries and enqueues operations to apply
-        the complete blocklist to the specified device.  For capacity-limited
-        device types (e.g. oci_nsg with a 50-rule limit), the IP list is
-        split into batched operations so each queue entry is small enough
-        for the device to apply in one call.
+        Queues the device's Pending_Work that no unfinished row covers, so IPs
+        with a confirmed record and excluded IPs are not sent. A device being
+        decommissioned gets nothing.
 
         Args:
-            device_id: ID of the newly added managed device.
+            device_id: ID of the managed device.
 
         Returns:
             A UUID operation_id string identifying the onboarding operation.
         """
         operation_id = str(uuid.uuid4())
 
-        with get_db(self.db_path) as conn:
-            # Look up device type for batch sizing
-            device_row = conn.execute(
-                "SELECT device_type FROM managed_devices WHERE id = ?",
+        with self._transaction() as conn:
+            device = conn.execute(
+                "SELECT decommissioning FROM managed_devices WHERE id = ?",
                 (device_id,),
             ).fetchone()
-            device_type = device_row["device_type"] if device_row else None
-            batch_size = OPERATION_BATCH_SIZE.get(device_type, 0)
-
-            # Get all current block entries
-            rows = conn.execute(
-                "SELECT id, ip_address FROM block_entries"
-            ).fetchall()
-
-            if not rows:
+            if device and device["decommissioning"]:
                 return operation_id
 
-            all_ips = [row["ip_address"] for row in rows]
-
-            # Skip IPs that already have a pending/in_progress operation
-            # queued for this device (avoids duplicates when onboarding
-            # races with a concurrent block operation).
-            already_queued = set()
-            pending_ops = conn.execute(
-                """SELECT ip_addresses FROM operation_queue
-                   WHERE device_id = ? AND action = 'add'
-                     AND status IN ('pending', 'in_progress')""",
-                (device_id,),
-            ).fetchall()
-            for pending_op in pending_ops:
-                already_queued.update(json.loads(pending_op["ip_addresses"]))
-
-            ips_to_push = [ip for ip in all_ips if ip not in already_queued]
-
-            if not ips_to_push:
+            if not pending_work.queue_pending(conn, device_id, "onboarding", operation_id):
                 return operation_id
-
-            # Split into batched operations for capacity-limited devices
-            if batch_size and len(ips_to_push) > batch_size:
-                for i in range(0, len(ips_to_push), batch_size):
-                    chunk = ips_to_push[i:i + batch_size]
-                    conn.execute(
-                        """INSERT INTO operation_queue
-                           (operation_id, device_id, action, ip_addresses, status, source)
-                           VALUES (?, ?, 'add', ?, 'pending', 'onboarding')""",
-                        (operation_id, device_id, json.dumps(chunk)),
-                    )
-            else:
-                conn.execute(
-                    """INSERT INTO operation_queue
-                       (operation_id, device_id, action, ip_addresses, status, source)
-                       VALUES (?, ?, 'add', ?, 'pending', 'onboarding')""",
-                    (operation_id, device_id, json.dumps(ips_to_push)),
-                )
-
-            # Create pending push_status records for each IP/device pair
-            entry_map = {row["ip_address"]: row["id"] for row in rows}
-            for ip in ips_to_push:
-                entry_id = entry_map.get(ip)
-                if entry_id:
-                    conn.execute(
-                        """INSERT OR IGNORE INTO push_statuses
-                           (block_entry_id, device_id, status)
-                           VALUES (?, ?, 'pending')""",
-                        (entry_id, device_id),
-                    )
 
         _write_audit_log(
             self.db_path,
@@ -423,8 +353,10 @@ class RulesEngine:
     def decommission_device(self, device_id: int, cleanup: bool = True) -> str:
         """Decommission a managed device, optionally cleaning up block rules first.
 
-        If cleanup=True, enqueues a 'remove' operation for all currently blocked
-        IPs on the device and retains the device record until cleanup completes.
+        If cleanup=True, marks the device as decommissioning, cancels its
+        unfinished adds and enqueues a removal for every device record, in one
+        transaction. The device is kept while a record remains or a row is in
+        progress; otherwise it is deleted at once.
         If cleanup=False, immediately deletes the device record and all
         associated push_status records via DeviceManager.
 
@@ -439,24 +371,37 @@ class RulesEngine:
         operation_id = str(uuid.uuid4())
 
         if cleanup:
-            with get_db(self.db_path) as conn:
-                # Get all current block entries to build the removal list
-                rows = conn.execute(
-                    "SELECT ip_address FROM block_entries"
-                ).fetchall()
+            with self._transaction() as conn:
+                conn.execute(
+                    "UPDATE managed_devices SET decommissioning = 1 WHERE id = ?",
+                    (device_id,),
+                )
+                # No failed items: these adds were not cancelled by the user
+                conn.execute(
+                    f"""UPDATE operation_queue
+                        SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP
+                        WHERE device_id = ? AND action = 'add' AND {_UNFINISHED}""",
+                    (device_id,),
+                )
+                # The cleanup takes over the other removals, which would drop an
+                # IP that is listed again and still cover it
+                conn.execute(
+                    f"""UPDATE operation_queue
+                        SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP
+                        WHERE device_id = ? AND action = 'remove'
+                          AND IFNULL(source, '') != 'decommission' AND {_UNFINISHED}""",
+                    (device_id,),
+                )
+                pending_work.queue_pending(conn, device_id, "decommission", operation_id)
 
-                all_ips = [row["ip_address"] for row in rows]
-
-                if all_ips:
-                    # Enqueue a 'remove' operation for this device
-                    conn.execute(
-                        """INSERT INTO operation_queue
-                           (operation_id, device_id, action, ip_addresses, status, source)
-                           VALUES (?, ?, 'remove', ?, 'pending', 'decommission')""",
-                        (operation_id, device_id, json.dumps(all_ips)),
-                    )
-                else:
-                    # No IPs to remove — delete device immediately
+                if not conn.execute(
+                    """SELECT 1 FROM device_records WHERE device_id = ?
+                       UNION ALL
+                       SELECT 1 FROM operation_queue
+                       WHERE device_id = ? AND status = 'in_progress'""",
+                    (device_id, device_id),
+                ).fetchone():
+                    # Nothing to remove: delete device immediately
                     conn.execute("DELETE FROM operation_queue WHERE device_id = ?", (device_id,))
                     conn.execute("DELETE FROM push_statuses WHERE device_id = ?", (device_id,))
                     conn.execute("DELETE FROM managed_devices WHERE id = ?", (device_id,))
@@ -470,7 +415,7 @@ class RulesEngine:
             action="device decommissioned" if cleanup else "device removed immediately",
             device_id=device_id,
             operation_id=operation_id,
-            details={"cleanup": cleanup},
+            details={"cleanup": cleanup, "device_id": device_id},
         )
 
         return operation_id
@@ -494,7 +439,8 @@ class RulesEngine:
             op_rows = conn.execute(
                 """SELECT id, device_id, action, ip_addresses, status,
                           attempt_count, max_attempts, error_message,
-                          created_at, started_at, completed_at, source
+                          created_at, started_at, completed_at, source, ip_notes,
+                          dismissed_at, next_retry_at
                    FROM operation_queue
                    WHERE operation_id = ?""",
                 (operation_id,),
@@ -503,40 +449,75 @@ class RulesEngine:
             if not op_rows:
                 return None
 
-            devices = []
+            # (device, action) -> {ip: reason}, and those with resolved or dismissed IPs
+            active, hidden = {}, set()
+            for item in conn.execute(
+                """SELECT device_id, action, ip, message,
+                          resolved_at IS NULL AND dismissed_at IS NULL AS active
+                   FROM failed_items WHERE operation_id = ? AND kind <> 'cancelled'""",
+                (operation_id,),
+            ):
+                key = (item["device_id"], item["action"])
+                if item["active"]:
+                    active.setdefault(key, {})[item["ip"]] = item["message"]
+                else:
+                    hidden.add(key)
+
+            devices, statuses = [], set()
             for op in op_rows:
                 ip_list = json.loads(op["ip_addresses"])
 
                 # Query push_statuses for this device and the IPs in this operation
-                push_rows = conn.execute(
-                    """SELECT ps.status, ps.error_message
-                       FROM push_statuses ps
-                       JOIN block_entries be ON ps.block_entry_id = be.id
-                       WHERE ps.device_id = ?
-                         AND be.ip_address IN ({})""".format(
-                        ",".join("?" for _ in ip_list)
-                    ),
-                    (op["device_id"], *ip_list),
-                ).fetchall()
+                push_rows = []
+                for chunk in op_queue.chunked(ip_list):
+                    push_rows += conn.execute(
+                        f"""SELECT {device_records.push_columns('ps')}, ps.note
+                           FROM block_entries be
+                           CROSS JOIN push_statuses ps ON ps.block_entry_id = be.id
+                           WHERE ps.device_id = ?
+                             AND be.ip_address IN ({','.join('?' for _ in chunk)})""",
+                        (op["device_id"], *chunk),
+                    ).fetchall()
+
+                key = (op["device_id"], op["action"])
+                failed = active.get(key, {})
+                failed = [failed[ip] for ip in ip_list if ip in failed]
+                status, error = op["status"], op["error_message"]
+                ignored = bool(op["dismissed_at"])  # left out of the overall status
+                if op["dismissed_at"]:
+                    status, error = "cancelled", None
+                elif not failed and status != "cancelled":
+                    error = None
+                    if status == "failed":  # nothing about it is a current problem
+                        retried = (op["next_retry_at"] is not None
+                                   and op["attempt_count"] < op["max_attempts"])
+                        status = "pending" if retried else "cancelled"
+                        ignored = not retried
+                elif failed and key in hidden:
+                    error = f"{len(failed)} IPs failed: {failed[0]}"
+                if not ignored:
+                    statuses.add(status)
 
                 devices.append({
                     "device_id": op["device_id"],
                     "action": op["action"],
-                    "status": op["status"],
+                    "status": status,
                     "ip_addresses": ip_list,
-                    "error_message": op["error_message"],
+                    "error_message": error,
+                    "ip_notes": json.loads(op["ip_notes"] or "{}"),
                     "push_statuses": [
                         {
                             "status": pr["status"],
                             "error_message": pr["error_message"],
+                            "note": None if lockout.skip_reason(pr["note"]) else pr["note"],
+                            "skip_reason": lockout.skip_reason(pr["note"]),
                         }
                         for pr in push_rows
                     ],
                 })
 
             # Derive overall status from individual operation statuses
-            statuses = {op["status"] for op in op_rows}
-            if statuses == {"completed"}:
+            if statuses <= {"completed"}:
                 overall = "completed"
             elif "in_progress" in statuses:
                 overall = "in_progress"

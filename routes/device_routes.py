@@ -1,19 +1,38 @@
 """Device management routes for adding, editing, removing, and testing devices."""
 
 from clients.net_security import apply_security
+import json
 import logging
 
-from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
+from flask import Blueprint, flash, jsonify, redirect, render_template, request, session, url_for
 
 from auth import login_required
 from config import Config
-from services.device_manager import DeviceManager
+from database import get_db
+from services import (connectivity, lockout, manual_retry, object_names,
+                      object_rename, paging, pending_work, settings)
+from services.device_manager import DeviceManager, CLOUD_CREDENTIAL_KEYS
 from services.rules_engine import RulesEngine
-from services.status_monitor import StatusMonitor
 
 logger = logging.getLogger(__name__)
 
 devices_bp = Blueprint("devices", __name__)
+
+
+# Device cards per page above the Summary_Threshold; fills the four-column grid
+CARDS_PER_PAGE = 24
+
+
+def _card_page(devices, args):
+    """The matching page of *devices* and what the pager needs."""
+    search = args.get("search", "").strip()
+    matches = [d for d in devices
+               if search.casefold() in f"{d.get('friendly_name') or ''}\n{d['hostname']}".casefold()]
+    pages = max(1, -(-len(matches) // CARDS_PER_PAGE))
+    page = min(max(args.get("page", 1, type=int), 1), pages)
+    shown = matches[(page - 1) * CARDS_PER_PAGE:page * CARDS_PER_PAGE]
+    return shown, {"search": search, "page": page, "pages": pages, "total": len(matches),
+                   "all_ids": [d["id"] for d in devices]}
 
 
 @devices_bp.route("/devices")
@@ -23,7 +42,70 @@ def devices_page():
     db_path = Config.DATABASE_PATH
     device_manager = DeviceManager(db_path=db_path)
     devices = device_manager.get_all_devices()
-    return render_template("devices.html", devices=devices)
+    with get_db(db_path) as conn:
+        default_object_name = object_names.default_name(conn)
+        threshold = settings.read_setting(conn, "status_summary_threshold")
+    counts = {"total": len(devices),
+              "online": sum(d["status"] == "online" for d in devices),
+              "offline": sum(d["status"] == "offline" for d in devices)}
+    pager = None
+    if len(devices) > threshold:  # Requirement 27: search and page the cards
+        devices, pager = _card_page(devices, request.args)
+    for device in devices:
+        device["protected"] = (None if device["device_type"] in lockout.CLOUD_TYPES
+                               else lockout.cached(device))
+        if device["rename_state"] == "incomplete":
+            device["old_object_name"] = object_rename.describe(
+                device, device["previous_name"])
+    return render_template("devices.html", devices=devices, counts=counts, pager=pager,
+                           default_object_name=default_object_name)
+
+
+_DEVICE_STATES = ("online", "offline", "unknown")
+# Any other stored status counts as unknown
+_STATE = "CASE WHEN status IN ('online', 'offline') THEN status ELSE 'unknown' END"
+_NAME = "COALESCE(NULLIF(friendly_name, ''), hostname)"
+_STATUS_VIEW = paging.View(
+    sorts={"name": _NAME, "state": _STATE},
+    default_sort="name",
+    search=(_NAME, "hostname"),
+    filters={"state": (_STATE, _DEVICE_STATES)},
+    key="id",
+)
+
+
+@devices_bp.route("/api/devices/status")
+@login_required
+def device_status():
+    """Return one page of devices and the number of devices in each state.
+
+    ``pending_count`` is the number of IPs with Pending_Work. ``sync`` holds the
+    Initial_Sync counts and state, and is None once every listed IP is applied.
+    ``offline_since`` and ``next_check_at`` (UTC) are set for offline devices.
+    """
+    query = paging.parse(request.args, _STATUS_VIEW)
+    with get_db(Config.DATABASE_PATH) as conn:
+        result = paging.fetch(
+            conn, query,
+            columns=f"""id, {_NAME} AS name, hostname, device_type, {_STATE} AS state,
+                CASE WHEN status = 'offline' THEN offline_since END AS offline_since,
+                CASE WHEN status = 'offline' THEN next_check_at END AS next_check_at,
+                decommissioning""",
+            source="managed_devices",
+        )
+        states = dict.fromkeys(_DEVICE_STATES, 0)
+        states.update(conn.execute(
+            f"SELECT {_STATE}, COUNT(*) FROM managed_devices GROUP BY 1").fetchall())
+        pending, applied = pending_work.device_counts(conn)
+        # Listed IPs confirmed per device, so that complete devices need no further query
+        listed = conn.execute("SELECT COUNT(*) FROM block_entries").fetchone()[0]
+        for device in result["items"]:
+            device["pending_count"] = pending.get(device["id"], 0)
+            # A device being removed has no Initial_Sync to report
+            complete = device.pop("decommissioning") or applied.get(device["id"], 0) == listed
+            sync = None if complete else pending_work.sync_status(conn, device["id"])
+            device["sync"] = sync if sync and sync["state"] else None
+    return jsonify({**result, "states": states})
 
 
 @devices_bp.route("/devices/add", methods=["POST"])
@@ -43,7 +125,8 @@ def add_device():
             password = request.form.get("password", "").strip()
             block_method = request.form.get("block_method", "floating_rule").strip()
             friendly_name = request.form.get("friendly_name", "").strip()
-            device = dm.add_pfsense(hostname, username, password, block_method, friendly_name)
+            device = dm.add_pfsense(hostname, username, password, block_method, friendly_name,
+                                    group_name=request.form.get("group_name", ""))
             msg = f"pfSense device {hostname} added successfully."
         elif device_type == "linux":
             hostname = request.form.get("hostname", "").strip()
@@ -62,7 +145,7 @@ def add_device():
             username = request.form.get("ssh_username", "").strip()
             password = request.form.get("ssh_password", "").strip()
             enable_password = request.form.get("enable_password", "").strip()
-            group_name = request.form.get("group_name", "SOC_BLOCKLIST").strip()
+            group_name = request.form.get("group_name", "").strip()
             friendly_name = request.form.get("friendly_name", "").strip()
             device = dm.add_cisco_ios(hostname, port, username, password, enable_password, acl_name=group_name, friendly_name=friendly_name)
             msg = f"Cisco IOS device {hostname} added successfully."
@@ -72,19 +155,19 @@ def add_device():
             username = request.form.get("ssh_username", "").strip()
             password = request.form.get("ssh_password", "").strip()
             enable_password = request.form.get("enable_password", "").strip()
-            group_name = request.form.get("group_name", "SOC_BLOCKLIST").strip()
+            group_name = request.form.get("group_name", "").strip()
             friendly_name = request.form.get("friendly_name", "").strip()
             device = dm.add_cisco_asa(hostname, port, username, password, enable_password, object_group_name=group_name, friendly_name=friendly_name)
             msg = f"Cisco ASA device {hostname} added successfully."
         elif device_type == "fortinet":
             hostname = request.form.get("hostname", "").strip()
             connection_protocol = request.form.get("connection_protocol", "ssh").strip()
-            group_name = request.form.get("group_name", "SOC_BLOCKLIST").strip()
+            group_name = request.form.get("group_name", "").strip()
             friendly_name = request.form.get("friendly_name", "").strip()
             if connection_protocol == "https":
                 api_key = request.form.get("api_key", "").strip()
                 api_port = int(request.form.get("api_port", 443))
-                device = dm.add_fortinet(hostname, 22, "", "", address_group_name=group_name, friendly_name=friendly_name, connection_protocol="https", api_key=api_key)
+                device = dm.add_fortinet(hostname, 22, "", "", address_group_name=group_name, friendly_name=friendly_name, connection_protocol="https", api_key=api_key, api_port=api_port)
             else:
                 port = int(request.form.get("ssh_port", 22))
                 username = request.form.get("ssh_username", "").strip()
@@ -94,12 +177,12 @@ def add_device():
         elif device_type == "palo_alto":
             hostname = request.form.get("hostname", "").strip()
             connection_protocol = request.form.get("connection_protocol", "ssh").strip()
-            group_name = request.form.get("group_name", "SOC_BLOCKLIST").strip()
+            group_name = request.form.get("group_name", "").strip()
             friendly_name = request.form.get("friendly_name", "").strip()
             if connection_protocol == "https":
                 api_key = request.form.get("api_key", "").strip()
                 api_port = int(request.form.get("api_port", 443))
-                device = dm.add_palo_alto(hostname, 22, "", "", address_group_name=group_name, friendly_name=friendly_name, connection_protocol="https", api_key=api_key)
+                device = dm.add_palo_alto(hostname, 22, "", "", address_group_name=group_name, friendly_name=friendly_name, connection_protocol="https", api_key=api_key, api_port=api_port)
             else:
                 port = int(request.form.get("ssh_port", 22))
                 username = request.form.get("ssh_username", "").strip()
@@ -111,7 +194,7 @@ def add_device():
             api_port = int(request.form.get("api_port", 443))
             username = request.form.get("ssh_username", "").strip()
             password = request.form.get("ssh_password", "").strip()
-            group_name = request.form.get("group_name", "SOC_BLOCKLIST").strip()
+            group_name = request.form.get("group_name", "").strip()
             friendly_name = request.form.get("friendly_name", "").strip()
             device = dm.add_unifi(hostname, api_port, username, password, network_list_name=group_name, friendly_name=friendly_name)
             msg = f"UniFi device {hostname} added successfully."
@@ -120,7 +203,7 @@ def add_device():
             port = int(request.form.get("ssh_port", 22))
             username = request.form.get("ssh_username", "").strip()
             password = request.form.get("ssh_password", "").strip()
-            group_name = request.form.get("group_name", "SOC_BLOCKLIST").strip()
+            group_name = request.form.get("group_name", "").strip()
             block_method = request.form.get("block_method", "address_group").strip()
             friendly_name = request.form.get("friendly_name", "").strip()
             device = dm.add_juniper_srx(hostname, port, username, password, address_group_name=group_name, block_method=block_method, friendly_name=friendly_name)
@@ -130,7 +213,7 @@ def add_device():
             port = int(request.form.get("ssh_port", 22))
             username = request.form.get("ssh_username", "").strip()
             password = request.form.get("ssh_password", "").strip()
-            group_name = request.form.get("group_name", "SOC_BLOCKLIST").strip()
+            group_name = request.form.get("group_name", "").strip()
             block_method = request.form.get("block_method", "address_group").strip()
             friendly_name = request.form.get("friendly_name", "").strip()
             device = dm.add_juniper_mx(hostname, port, username, password, address_group_name=group_name, block_method=block_method, friendly_name=friendly_name)
@@ -141,7 +224,7 @@ def add_device():
             username = request.form.get("ssh_username", "").strip()
             password = request.form.get("ssh_password", "").strip()
             domain = request.form.get("domain", "").strip()
-            group_name = request.form.get("group_name", "SOC_BLOCKLIST").strip()
+            group_name = request.form.get("group_name", "").strip()
             friendly_name = request.form.get("friendly_name", "").strip()
             device = dm.add_checkpoint(hostname, api_port, username, password, domain=domain, object_group_name=group_name, friendly_name=friendly_name)
             msg = f"Check Point device {hostname} added successfully."
@@ -235,7 +318,8 @@ def add_device_json():
             friendly_name = (data.get("friendly_name") or "").strip()
             if not hostname or not username or not password:
                 return jsonify({"success": False, "message": "Hostname, username, and password are required."}), 400
-            device = dm.add_pfsense(hostname, username, password, block_method, friendly_name)
+            device = dm.add_pfsense(hostname, username, password, block_method, friendly_name,
+                                    group_name=data.get("group_name") or "")
         elif device_type == "linux":
             hostname = (data.get("hostname") or "").strip()
             port = int(data.get("port") or 22)
@@ -254,7 +338,7 @@ def add_device_json():
             username = (data.get("ssh_username") or "").strip()
             password = (data.get("ssh_password") or "").strip()
             enable_password = (data.get("enable_password") or "").strip()
-            group_name = (data.get("group_name") or "SOC_BLOCKLIST").strip()
+            group_name = (data.get("group_name") or "").strip()
             friendly_name = (data.get("friendly_name") or "").strip()
             device = dm.add_cisco_ios(hostname, port, username, password, enable_password, acl_name=group_name, friendly_name=friendly_name)
         elif device_type == "cisco_asa":
@@ -263,18 +347,18 @@ def add_device_json():
             username = (data.get("ssh_username") or "").strip()
             password = (data.get("ssh_password") or "").strip()
             enable_password = (data.get("enable_password") or "").strip()
-            group_name = (data.get("group_name") or "SOC_BLOCKLIST").strip()
+            group_name = (data.get("group_name") or "").strip()
             friendly_name = (data.get("friendly_name") or "").strip()
             device = dm.add_cisco_asa(hostname, port, username, password, enable_password, object_group_name=group_name, friendly_name=friendly_name)
         elif device_type == "fortinet":
             hostname = (data.get("hostname") or "").strip()
             connection_protocol = (data.get("connection_protocol") or "ssh").strip()
-            group_name = (data.get("group_name") or "SOC_BLOCKLIST").strip()
+            group_name = (data.get("group_name") or "").strip()
             friendly_name = (data.get("friendly_name") or "").strip()
             if connection_protocol == "https":
                 api_key = (data.get("api_key") or "").strip()
                 api_port = int(data.get("api_port") or 443)
-                device = dm.add_fortinet(hostname, 22, "", "", address_group_name=group_name, friendly_name=friendly_name, connection_protocol="https", api_key=api_key)
+                device = dm.add_fortinet(hostname, 22, "", "", address_group_name=group_name, friendly_name=friendly_name, connection_protocol="https", api_key=api_key, api_port=api_port)
             else:
                 port = int(data.get("ssh_port") or 22)
                 username = (data.get("ssh_username") or "").strip()
@@ -283,12 +367,12 @@ def add_device_json():
         elif device_type == "palo_alto":
             hostname = (data.get("hostname") or "").strip()
             connection_protocol = (data.get("connection_protocol") or "ssh").strip()
-            group_name = (data.get("group_name") or "SOC_BLOCKLIST").strip()
+            group_name = (data.get("group_name") or "").strip()
             friendly_name = (data.get("friendly_name") or "").strip()
             if connection_protocol == "https":
                 api_key = (data.get("api_key") or "").strip()
                 api_port = int(data.get("api_port") or 443)
-                device = dm.add_palo_alto(hostname, 22, "", "", address_group_name=group_name, friendly_name=friendly_name, connection_protocol="https", api_key=api_key)
+                device = dm.add_palo_alto(hostname, 22, "", "", address_group_name=group_name, friendly_name=friendly_name, connection_protocol="https", api_key=api_key, api_port=api_port)
             else:
                 port = int(data.get("ssh_port") or 22)
                 username = (data.get("ssh_username") or "").strip()
@@ -299,7 +383,7 @@ def add_device_json():
             api_port = int(data.get("api_port") or 443)
             username = (data.get("ssh_username") or "").strip()
             password = (data.get("ssh_password") or "").strip()
-            group_name = (data.get("group_name") or "SOC_BLOCKLIST").strip()
+            group_name = (data.get("group_name") or "").strip()
             friendly_name = (data.get("friendly_name") or "").strip()
             device = dm.add_unifi(hostname, api_port, username, password, network_list_name=group_name, friendly_name=friendly_name)
         elif device_type == "juniper_srx":
@@ -307,7 +391,7 @@ def add_device_json():
             port = int(data.get("ssh_port") or 22)
             username = (data.get("ssh_username") or "").strip()
             password = (data.get("ssh_password") or "").strip()
-            group_name = (data.get("group_name") or "SOC_BLOCKLIST").strip()
+            group_name = (data.get("group_name") or "").strip()
             block_method = (data.get("block_method") or "address_group").strip()
             friendly_name = (data.get("friendly_name") or "").strip()
             device = dm.add_juniper_srx(hostname, port, username, password, address_group_name=group_name, block_method=block_method, friendly_name=friendly_name)
@@ -316,7 +400,7 @@ def add_device_json():
             port = int(data.get("ssh_port") or 22)
             username = (data.get("ssh_username") or "").strip()
             password = (data.get("ssh_password") or "").strip()
-            group_name = (data.get("group_name") or "SOC_BLOCKLIST").strip()
+            group_name = (data.get("group_name") or "").strip()
             block_method = (data.get("block_method") or "address_group").strip()
             friendly_name = (data.get("friendly_name") or "").strip()
             device = dm.add_juniper_mx(hostname, port, username, password, address_group_name=group_name, block_method=block_method, friendly_name=friendly_name)
@@ -326,7 +410,7 @@ def add_device_json():
             username = (data.get("ssh_username") or "").strip()
             password = (data.get("ssh_password") or "").strip()
             domain = (data.get("domain") or "").strip()
-            group_name = (data.get("group_name") or "SOC_BLOCKLIST").strip()
+            group_name = (data.get("group_name") or "").strip()
             friendly_name = (data.get("friendly_name") or "").strip()
             device = dm.add_checkpoint(hostname, api_port, username, password, domain=domain, object_group_name=group_name, friendly_name=friendly_name)
         elif device_type == "aws_waf":
@@ -385,6 +469,31 @@ def add_device_json():
         return jsonify({"success": False, "message": "An unexpected error occurred."}), 500
 
 
+# Prefix of each cloud type's credential inputs in the Edit Device form
+_CLOUD_INPUT_PREFIXES = {"aws_waf": "edit_aws_waf_", "azure_nsg": "edit_azure_",
+                         "gcp_firewall": "edit_gcp_", "oci_nsg": "edit_oci_"}
+
+# Stored address, port and credential columns
+_CONNECTION_FIELDS = (
+    "hostname", "ssh_port", "api_port", "cloud_region", "cloud_resource_id",
+    "web_username", "web_password", "ssh_username", "ssh_password",
+    "ssh_key_path", "ssh_key", "sudo_password", "enable_password",
+    "cloud_credentials", "connection_protocol",
+)
+
+
+def _retry_after_connection_change(db_path, device_id):
+    """Retry the failures that new connection settings may fix."""
+    kinds = ("auth", "config")
+    try:
+        if manual_retry.has_failures(db_path, device_id, kinds):
+            manual_retry.retry(db_path, session["user"], "device",
+                               device_id=device_id, kinds=kinds)
+    except Exception:
+        # The device is saved either way
+        logger.exception("Retry after editing device %s failed", device_id)
+
+
 @devices_bp.route("/devices/edit/<int:device_id>", methods=["POST"])
 @login_required
 def edit_device(device_id):
@@ -396,7 +505,7 @@ def edit_device(device_id):
     for key in ("hostname", "web_username", "web_password", "block_method",
                 "ssh_username", "ssh_password", "ssh_key_path", "friendly_name",
                 "ssh_key", "sudo_password", "enable_password", "group_name",
-                "cloud_credentials", "cloud_region", "cloud_resource_id",
+                "cloud_region", "cloud_resource_id",
                 "connection_protocol", "ipv4_group_name", "ipv6_group_name"):
         val = request.form.get(key, "").strip()
         if val:
@@ -414,18 +523,60 @@ def edit_device(device_id):
         fields["verify_identity"] = 1 if request.form.get("verify_identity") else 0
         fields["ssh_legacy"] = 1 if request.form.get("ssh_legacy") else 0
 
+    # The Edit dialog saves by script before it switches the pfSense block method
+    scripted = request.headers.get("X-Requested-With") == "fetch"
+    messages = []
+    ok = False
     try:
-        dm.update_device(device_id, **fields)
-        flash("Device updated successfully.")
+        with get_db(db_path) as conn:
+            before = conn.execute(
+                "SELECT * FROM managed_devices WHERE id = ?", (device_id,)
+            ).fetchone()
+        kind = before["device_type"] if before else None
+        # A pfSense method change needs rules set up on the firewall, which only
+        # /settings/switch-block-method does
+        method = fields.pop("block_method", None) if kind == "pfsense" else None
+        if kind in _CLOUD_INPUT_PREFIXES:
+            prefix = _CLOUD_INPUT_PREFIXES[kind]
+            credentials = dm.merge_cloud_credentials(device_id, {
+                key: request.form.get(prefix + key, "")
+                for key in CLOUD_CREDENTIAL_KEYS[kind]})
+            if credentials:
+                fields["cloud_credentials"] = credentials
+        updated = dm.update_device(device_id, **fields)
+        ok = True
+        messages.append(("Device updated successfully.", "message"))
+        if "rename_notice" in updated:
+            renamed, message = updated["rename_notice"]
+            messages.append((message, "message" if renamed else "error"))
+        if method and method != before["block_method"] and not scripted:
+            messages.append(("The block method was not changed. Changing it "
+                             "needs JavaScript in the browser.", "error"))
+        if before and any(before[k] != updated[k] for k in _CONNECTION_FIELDS):
+            _retry_after_connection_change(db_path, device_id)
     except ValueError as e:
-        flash(str(e), "error")
+        messages.append((str(e), "error"))
     except Exception as e:
         logger.error("Error editing device %s: %s", device_id, e)
-        flash("An unexpected error occurred while updating the device.", "error")
+        messages.append(("An unexpected error occurred while updating the device.", "error"))
 
+    if scripted:
+        return (jsonify({"success": ok, "message": " ".join(m for m, _ in messages)}),
+                200 if ok else 400)
+    for message, category in messages:
+        flash(message, category)
     return redirect(url_for("devices.devices_page"))
 
 
+
+
+@devices_bp.route("/devices/remove-old-object/<int:device_id>", methods=["POST"])
+@login_required
+def remove_old_object(device_id):
+    """Finish a name change once the user has updated the references."""
+    ok, message = object_rename.remove_old(Config.DATABASE_PATH, device_id)
+    flash(message, "message" if ok else "error")
+    return redirect(url_for("devices.devices_page"))
 
 
 @devices_bp.route("/devices/remove/<int:device_id>", methods=["POST"])
@@ -481,9 +632,9 @@ def remove_device(device_id):
 def test_device(device_id):
     """Test connectivity to a device and return JSON result.
 
-    For new device types (cisco_ios, cisco_asa, fortinet, palo_alto, unifi),
-    instantiates the correct client via CLIENT_REGISTRY and calls check_health().
-    For legacy types, falls back to StatusMonitor.check_device().
+    Logs in through the device's client, so that a refused login and an
+    unreachable device get different messages. ``status`` is "online" for
+    any reachable device, including one that refuses the login.
     """
     db_path = Config.DATABASE_PATH
     dm = DeviceManager(db_path=db_path)
@@ -495,34 +646,27 @@ def test_device(device_id):
             return jsonify({"success": False, "message": f"Device {device_id} not found."}), 404
 
         device_type = device.get("device_type", "")
-        client_types = {"cisco_ios", "cisco_asa", "fortinet", "palo_alto", "unifi",
-                        "aws_waf", "azure_nsg", "gcp_firewall", "oci_nsg",
-                        "juniper_srx", "juniper_mx", "checkpoint"}
+        from services.push_orchestrator import CLIENT_REGISTRY
+        factory = CLIENT_REGISTRY.get(device_type)
+        if factory is None:
+            return jsonify({"success": False, "message": f"No client registered for type '{device_type}'."}), 400
+        probe = factory(device).probe()
+        status = "online" if probe.reachable else "offline"
 
-        if device_type in client_types:
-            from services.push_orchestrator import CLIENT_REGISTRY
-            factory = CLIENT_REGISTRY.get(device_type)
-            if factory is None:
-                return jsonify({"success": False, "message": f"No client registered for type '{device_type}'."}), 400
-            client = factory(device)
-            healthy = client.check_health()
-            status = "online" if healthy else "offline"
+        # A manual check: it starts Recovery, or takes the device offline
+        record = (connectivity.record_reached if probe.reachable
+                  else connectivity.record_unreachable)
+        record(device_id, by_call=False, db_path=db_path)
+
+        success = probe.reachable and probe.kind is None
+        if success:
+            message = "Connection successful."
+        elif not probe.reachable:
+            message = "Connection failed: device is unreachable."
+        elif probe.kind == "auth":
+            message = "Login failed: the device is reachable but refused the credentials."
         else:
-            monitor = StatusMonitor(db_path=db_path)
-            status = monitor.check_device(device)
-
-        # Persist status to DB so the GUI reflects it immediately
-        from datetime import datetime, timezone
-        from database import get_db
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        with get_db(db_path) as conn:
-            conn.execute(
-                "UPDATE managed_devices SET status = ?, last_checked = ? WHERE id = ?",
-                (status, now, device_id),
-            )
-
-        success = status == "online"
-        message = "Connection successful." if success else "Connection failed."
+            message = "Connection failed."
         return jsonify({"success": success, "message": message, "status": status})
     except Exception as e:
         logger.error("Error testing device %s: %s", device_id, e)

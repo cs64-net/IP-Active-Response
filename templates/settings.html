@@ -34,6 +34,16 @@
 {% endblock %}
 
 {% block content %}
+{% macro setting_help(name) %}
+{% set s = engine_settings[name] %}
+<div class="form-text" id="{{ name }}-help">{{ s.explanation }} Unit: {{ s.unit }}. Default: {{ s.default }}. Range: {{ s.minimum }} to {{ s.maximum }}.</div>
+{% endmacro %}
+{% macro setting_input(name) %}
+{% set s = engine_settings[name] %}
+<input type="number" class="form-control" id="{{ name }}" name="{{ name }}" form="app-settings-form"
+       value="{{ settings[name] }}" min="{{ s.minimum }}" max="{{ s.maximum }}" step="1" aria-describedby="{{ name }}-help">
+{% endmacro %}
+<h1 class="page-title">Settings</h1>
 <!-- Application Settings -->
 <div class="card mb-4">
     <div class="card-header fw-semibold"><i class="bi bi-shield-lock me-2"></i>Connection security</div>
@@ -52,7 +62,7 @@
             {% endfor %}
             <button type="submit" class="btn btn-primary btn-sm mt-2">Save</button>
         </form>
-        <form method="POST" action="{{ url_for('settings.forget_ssh_host_keys') }}" class="mt-2" onsubmit="return confirm('Forget all saved SSH host keys?')">
+        <form method="POST" action="{{ url_for('settings.forget_ssh_host_keys') }}" class="mt-2" data-confirm="Forget all saved SSH host keys?">
             <button type="submit" class="btn btn-outline-secondary btn-sm">Forget saved SSH host keys</button>
         </form>
     </div>
@@ -63,7 +73,7 @@
     <div class="card-body">
         <p class="small text-muted">The address honeypots use to download their installer and send alerts. Set this if you reach this GUI through a proxy. Leave blank to use the address in your browser.</p>
         <form method="POST" action="{{ url_for('settings.update_honeypot_server') }}" class="d-flex gap-2">
-            <input type="text" class="form-control" name="honeypot_server_url" value="{{ settings.get('honeypot_server_url') or '' }}" placeholder="http://192.168.1.10:8000" style="max-width:26rem">
+            <input type="text" class="form-control" name="honeypot_server_url" aria-label="Honeypot server address" value="{{ settings.get('honeypot_server_url') or '' }}" placeholder="http://192.168.1.10:8000" style="max-width:26rem">
             <button type="submit" class="btn btn-primary btn-sm">Save</button>
         </form>
     </div>
@@ -74,12 +84,12 @@
         <h5 class="mb-0"><i class="bi bi-sliders me-2"></i>Application Settings</h5>
     </div>
     <div class="card-body">
-        <form method="POST" action="{{ url_for('settings.update') }}">
-            <div class="row g-3 align-items-end">
+        <form method="POST" action="{{ url_for('settings.update') }}" id="app-settings-form">
+            <div class="row g-3 align-items-start">
                 <div class="col-md-4">
                     <label for="monitor_interval" class="form-label small fw-semibold">Monitor Interval (seconds)</label>
-                    <input type="number" class="form-control" id="monitor_interval" name="monitor_interval"
-                           value="{{ settings.monitor_interval }}" min="1" required>
+                    {{ setting_input('monitor_interval') }}
+                    {{ setting_help('monitor_interval') }}
                 </div>
                 <div class="col-md-4">
                     <label for="concurrency_limit" class="form-label small fw-semibold">
@@ -88,10 +98,10 @@
                               title="Controls how many devices are updated in parallel. Higher values speed up bulk operations but increase load on your network."
                               style="cursor:help;">&#9432;</span>
                     </label>
-                    <input type="number" class="form-control" id="concurrency_limit" name="concurrency_limit"
-                           value="{{ settings.concurrency_limit }}" min="1" max="50">
+                    {{ setting_input('concurrency_limit') }}
+                    {{ setting_help('concurrency_limit') }}
                 </div>
-                <div class="col-md-4">
+                <div class="col-md-4 align-self-center">
                     <button type="submit" class="btn btn-primary">
                         <i class="bi bi-check-lg me-1"></i>Save Settings
                     </button>
@@ -113,10 +123,41 @@
                 </div>
                 <div id="protected-range-result" class="small mb-2"></div>
                 <div id="protected-ranges-list">
-                    <span class="text-muted small">Loading...</span>
+                    <span class="text-muted small"><span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Loading...</span>
                 </div>
             </div>
         </div>
+    </div>
+</div>
+
+<!-- Engine and health checks: submitted with the Application Settings form -->
+<div class="card settings-card mb-4">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-cpu me-2"></i>Engine and health checks</h5>
+    </div>
+    <div class="card-body">
+        <div class="row g-3">
+            {% for name, s in engine_settings.items() if name not in ('monitor_interval', 'concurrency_limit') %}
+            <div class="col-md-4">
+                <label for="{{ name }}" class="form-label small fw-semibold">{{ s.label }} ({{ s.unit }})</label>
+                {{ setting_input(name) }}
+                {{ setting_help(name) }}
+            </div>
+            {% endfor %}
+            <div class="col-md-4">
+                <label for="default_object_name" class="form-label small fw-semibold">Default object name</label>
+                <input type="text" class="form-control" id="default_object_name" name="default_object_name" form="app-settings-form"
+                       value="{{ settings.default_object_name or 'SOC_BLOCKLIST' }}" maxlength="31" aria-describedby="default_object_name-help">
+                <div class="form-text" id="default_object_name-help">Blocklist object name for devices added without their own name. Existing devices keep their names. Letters, digits and _, starting with a letter, at most 31 characters. Default: SOC_BLOCKLIST.</div>
+            </div>
+        </div>
+        <button type="submit" class="btn btn-primary mt-3" form="app-settings-form">
+            <i class="bi bi-check-lg me-1"></i>Save Settings
+        </button>
+        <button type="button" class="btn btn-outline-info mt-3 ms-2" id="retry-all-btn">
+            <i class="bi bi-arrow-counterclockwise me-1"></i>Retry all failures
+        </button>
+        <span class="small ms-2" id="retry-all-result" role="status"></span>
     </div>
 </div>
 
@@ -138,7 +179,7 @@
                 </tr>
             </thead>
             <tbody id="users-tbody">
-                <tr><td colspan="2" class="text-center text-muted py-3">Loading...</td></tr>
+                <tr><td colspan="2" class="text-center text-muted py-3"><span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Loading...</td></tr>
             </tbody>
         </table>
         </div>
@@ -242,7 +283,7 @@
                     <tr><th>Name</th><th>Key</th><th>Created By</th><th>Created</th><th>Last Used</th><th>Actions</th></tr>
                 </thead>
                 <tbody id="api-keys-tbody">
-                    <tr><td colspan="6" class="text-center text-muted py-3">Loading...</td></tr>
+                    <tr><td colspan="6" class="text-center text-muted py-3"><span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Loading...</td></tr>
                 </tbody>
             </table>
         </div>
@@ -325,17 +366,19 @@
             document.querySelectorAll('.remove-user-btn').forEach(function(btn) {
                 btn.addEventListener('click', function() {
                     var username = this.getAttribute('data-username');
-                    if (!confirm('Remove user "' + username + '"? This cannot be undone.')) return;
-                    fetch("{{ url_for('auth.remove_user') }}", {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({username: username})
-                    })
-                    .then(function(r) { return r.json(); })
-                    .then(function(data) {
-                        if (data.success) { loadUsers(); } else { alert(data.message); }
-                    })
-                    .catch(function() { alert('Request failed.'); });
+                    ui.confirm('Remove user "' + username + '"? This cannot be undone.').then(function(ok) {
+                        if (!ok) return;
+                        fetch("{{ url_for('auth.remove_user') }}", {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({username: username})
+                        })
+                        .then(function(r) { return r.json(); })
+                        .then(function(data) {
+                            if (data.success) { loadUsers(); } else { ui.toast(data.message, {type: 'error'}); }
+                        })
+                        .catch(function() { ui.toast('Request failed.', {type: 'error'}); });
+                    });
                 });
             });
         })
@@ -505,6 +548,23 @@
         }
     });
 
+    // === Manual retry ===
+    document.getElementById('retry-all-btn').addEventListener('click', function() {
+        var btn = this;
+        var result = document.getElementById('retry-all-result');
+        btn.disabled = true;
+        result.textContent = 'Retrying...';
+        fetch('/api/retry', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scope: 'all' })
+        })
+        .then(function(r) { return r.json(); })
+        .then(function(data) { result.textContent = data.message; })
+        .catch(function() { result.textContent = 'Retry failed.'; })
+        .then(function() { btn.disabled = false; });
+    });
+
     // === API Key Management ===
     function loadApiKeys() {
         fetch('/api/v1/keys')
@@ -530,13 +590,15 @@
 
             tbody.querySelectorAll('.delete-api-key-btn').forEach(function(btn) {
                 btn.addEventListener('click', function() {
-                    if (!confirm('Delete this API key? Any integrations using it will stop working.')) return;
                     var keyId = this.getAttribute('data-id');
-                    fetch('/api/v1/keys/' + keyId, { method: 'DELETE' })
-                    .then(function(r) { return r.json(); })
-                    .then(function(data) {
-                        if (data.success) loadApiKeys();
-                        else alert(data.message);
+                    ui.confirm('Delete this API key? Any integrations using it will stop working.').then(function(ok) {
+                        if (!ok) return;
+                        fetch('/api/v1/keys/' + keyId, { method: 'DELETE' })
+                        .then(function(r) { return r.json(); })
+                        .then(function(data) {
+                            if (data.success) loadApiKeys();
+                            else ui.toast(data.message, {type: 'error'});
+                        });
                     });
                 });
             });

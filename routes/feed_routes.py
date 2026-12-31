@@ -7,8 +7,12 @@ from flask import Blueprint, flash, jsonify, redirect, render_template, request,
 
 from auth import login_required
 from config import Config
+from database import get_db
+from routes.preview import preview_failure, preview_result
+from services import paging
 from services.feed_manager import FeedManager
 from services.feed_scheduler import FeedScheduler
+from services.feed_types import FeedFetchError
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +97,32 @@ def add_feed():
         flash("An unexpected error occurred while creating the feed.", "error")
 
     return redirect(url_for("feeds.index"))
+
+
+@feed_bp.route("/feeds/preview", methods=["POST"])
+@login_required
+def preview_feed():
+    """Count the entries of a feed URL; with ``id``, as a new URL of that feed."""
+    url = request.form.get("url", "").strip()
+    feed_id = request.form.get("id", "").strip()
+    manager = _get_feed_manager()
+    replaced = 0
+    if feed_id:
+        with get_db(Config.DATABASE_PATH) as conn:
+            if not conn.execute("SELECT 1 FROM feeds WHERE id = ?", (feed_id,)).fetchone():
+                return preview_failure("Feed not found.", 404)
+            replaced = conn.execute(
+                "SELECT COUNT(DISTINCT ip_address) FROM feed_entries WHERE feed_id = ?",
+                (feed_id,),
+            ).fetchone()[0]
+    try:
+        manager._validate_url(url)
+        result = manager.feed_parser.fetch_and_parse(url)
+    except (ValueError, FeedFetchError) as e:
+        return preview_failure(str(e))
+    if not result.ip_set:
+        return preview_failure("Test fetch returned zero valid IPs")
+    return preview_result(len(result.ip_set), replaced)
 
 
 @feed_bp.route("/feeds/<int:feed_id>/edit", methods=["POST"])
@@ -220,16 +250,27 @@ def refresh_feed(feed_id):
     return redirect(url_for("feeds.index"))
 
 
+_FEED_VIEW = paging.View(
+    sorts={"name": "name", "url": "url", "interval": "refresh_interval", "enabled": "enabled",
+           "last_fetch": "last_fetch_time", "status": "last_fetch_status",
+           "ip_count": "last_fetch_ip_count", "created": "created_at"},
+    default_sort="-created",
+    search=("name", "url"),
+    filters={"status": ("last_fetch_status", ("success", "failed", "pending")),
+             "enabled": ("enabled", ("0", "1"))},
+)
+
+
 @feed_bp.route("/api/feeds")
 @login_required
 def api_feeds():
-    """JSON list of all feeds with state (excludes geo-blocking feeds)."""
-    manager = _get_feed_manager()
+    """One page of feeds with state (excludes geo-blocking feeds)."""
+    query = paging.parse(request.args, _FEED_VIEW)
     try:
-        all_feeds = manager.get_all_feeds()
-        # Exclude geo-blocking feeds (identified by "Geo: " name prefix)
-        feeds = [f for f in all_feeds if not f.get("name", "").startswith("Geo: ")]
-        return jsonify({"success": True, "feeds": feeds})
+        with get_db(Config.DATABASE_PATH) as conn:
+            page = paging.fetch(conn, query, "*", "feeds",
+                                where=("substr(name, 1, 5) != 'Geo: '",))
+        return jsonify({"success": True, **page})
     except Exception as e:
         logger.error("Error fetching feeds for API: %s", e)
         return jsonify({"success": False, "message": "Failed to fetch feeds."}), 500

@@ -11,6 +11,9 @@ import time
 
 from database import get_db
 from services.feed_types import DiffResult, SyncResult
+from services.ip_validation import canonical_ip
+from services.op_queue import chunked
+from services.source_ownership import held_elsewhere
 
 logger = logging.getLogger(__name__)
 
@@ -33,28 +36,31 @@ class DiffSyncEngine:
     def compute_diff(self, feed_id: int, new_ips: set[str]) -> DiffResult:
         """Compute IPs to add and IPs to remove for a feed.
 
-        Compares the new IP set against the previously stored set for this feed
-        and returns the set differences.
+        Compares the new IP set against the previously stored set for this feed.
+        Spellings of the same address count as equal.
 
         Args:
             feed_id: The database ID of the feed.
             new_ips: The current set of IPs parsed from the feed.
 
         Returns:
-            DiffResult with ips_to_add (new - previous) and ips_to_remove (previous - new).
+            DiffResult with ips_to_add (new - previous, in canonical form) and
+            ips_to_remove (previous - new, as stored).
         """
-        previous_ips = self._get_previous_ips(feed_id)
-        ips_to_add = new_ips - previous_ips
-        ips_to_remove = previous_ips - new_ips
-        return DiffResult(ips_to_add=ips_to_add, ips_to_remove=ips_to_remove)
+        new = {canonical_ip(ip) for ip in new_ips}
+        previous = {ip: canonical_ip(ip) for ip in self._get_previous_ips(feed_id)}
+        return DiffResult(
+            ips_to_add=new - set(previous.values()),
+            ips_to_remove={ip for ip, key in previous.items() if key not in new},
+        )
 
     def apply_diff(self, feed_id: int, feed_name: str, diff: DiffResult) -> SyncResult:
         """Apply computed diff: bulk add new IPs, bulk remove stale IPs.
 
         Adds new IPs via RulesEngine.process_block() in chunks of CHUNK_SIZE.
-        Only removes IPs not present in other active feeds or manually added.
-        Removes via RulesEngine.process_unblock() in chunks.
-        Updates feed_entries table to reflect current IP set.
+        An IP enters feed_entries only when its chunk succeeded, so the next
+        refresh retries a failed chunk. Removals go through release(). Only
+        added and removed rows of feed_entries are written.
 
         Args:
             feed_id: The database ID of the feed.
@@ -65,66 +71,70 @@ class DiffSyncEngine:
             SyncResult with counts, operation_ids, and any errors.
         """
         start_time = time.time()
-        operation_ids: list[str] = []
-        errors: list[str] = []
-        total_added = 0
-        total_removed = 0
-
+        result = SyncResult(ips_added=0, ips_removed=0, duration_seconds=0.0)
         added_by = f"feed:{feed_name}"
 
-        # Process additions in chunks
-        ips_to_add_list = sorted(diff.ips_to_add)
-        for i in range(0, len(ips_to_add_list), self.CHUNK_SIZE):
-            chunk = ips_to_add_list[i : i + self.CHUNK_SIZE]
+        for i, chunk in enumerate(chunked(sorted(diff.ips_to_add), self.CHUNK_SIZE)):
             try:
-                result = self.rules_engine.process_block(chunk, added_by, skip_invalid=True)
-                operation_ids.append(result["operation_id"])
-                total_added += len(result.get("ips_added", []))
-                if result.get("errors"):
-                    errors.extend(result["errors"])
+                # The rows include IPs already listed (this feed holds them too)
+                # and commit with the block
+                block = self.rules_engine.process_block(
+                    chunk, added_by, skip_invalid=True,
+                    record=lambda conn: self._insert_feed_entries(feed_id, chunk, conn))
+                result.operation_ids.append(block["operation_id"])
+                result.ips_added += len(block.get("ips_added", []))
+                result.errors.extend(block.get("errors") or [])
             except Exception as e:
-                logger.error("Error adding chunk %d for feed %s: %s", i // self.CHUNK_SIZE, feed_name, e)
-                errors.append(f"Add chunk {i // self.CHUNK_SIZE} failed: {e}")
+                logger.error("Error adding chunk %d for feed %s: %s", i, feed_name, e)
+                result.errors.append(f"Add chunk {i} failed: {e}")
 
-        # Filter removals to only exclusive IPs
-        exclusive_ips = [
-            ip for ip in diff.ips_to_remove
-            if self._is_ip_exclusive_to_feed(ip, feed_id)
-        ]
+        result.errors.extend(self.release(feed_id, feed_name, diff.ips_to_remove, result))
 
-        # Process removals in chunks
-        exclusive_ips_sorted = sorted(exclusive_ips)
-        for i in range(0, len(exclusive_ips_sorted), self.CHUNK_SIZE):
-            chunk = exclusive_ips_sorted[i : i + self.CHUNK_SIZE]
-            try:
-                result = self.rules_engine.process_unblock(chunk, added_by)
-                operation_ids.append(result["operation_id"])
-                total_removed += len(result.get("ips_removed", []))
-                if result.get("errors"):
-                    errors.extend(result["errors"])
-            except Exception as e:
-                logger.error("Error removing chunk %d for feed %s: %s", i // self.CHUNK_SIZE, feed_name, e)
-                errors.append(f"Remove chunk {i // self.CHUNK_SIZE} failed: {e}")
-
-        # Compute the new full IP set and update feed_entries
-        previous_ips = self._get_previous_ips(feed_id)
-        current_ips = (previous_ips | diff.ips_to_add) - diff.ips_to_remove
-        self._update_feed_entries(feed_id, current_ips)
-
-        duration = time.time() - start_time
+        result.duration_seconds = time.time() - start_time
         logger.info(
             "Feed %s sync complete: %d added, %d removed in %.2fs",
-            feed_name, total_added, total_removed, duration,
+            feed_name, result.ips_added, result.ips_removed, result.duration_seconds,
         )
+        return result
 
-        return SyncResult(
-            ips_added=total_added,
-            ips_removed=total_removed,
-            duration_seconds=duration,
-            operation_ids=operation_ids,
-            errors=errors,
-        )
+    def release(self, feed_id: int, feed_name: str, ips: set[str],
+                result: SyncResult) -> list[str]:
+        """Drop IPs from a feed, unblocking those no other source holds.
 
+        Rows of IPs held elsewhere are deleted at once. Other rows are deleted
+        only after their unblock chunk succeeded, so a failed removal is tried
+        again by the next refresh.
+
+        Args:
+            feed_id: The database ID of the feed.
+            feed_name: The name of the feed (used for tagging).
+            ips: IPs as stored in feed_entries.
+            result: Removed count, operation_ids and RulesEngine errors are
+                added to it.
+
+        Returns:
+            One message per failed unblock chunk.
+        """
+        if not ips:
+            return []
+        with get_db(self.db_path) as conn:
+            held = held_elsewhere(conn, ips, excluding=("feed", feed_id))
+        self._delete_feed_entries(feed_id, held)
+
+        failures: list[str] = []
+        for i, chunk in enumerate(chunked(sorted(set(ips) - held), self.CHUNK_SIZE)):
+            try:
+                unblock = self.rules_engine.process_unblock(
+                    chunk, f"feed:{feed_name}", releasing=("feed", feed_id))
+                result.operation_ids.append(unblock["operation_id"])
+                result.ips_removed += len(unblock.get("ips_removed", []))
+                if unblock.get("errors"):
+                    raise ValueError("; ".join(unblock["errors"]))
+                self._delete_feed_entries(feed_id, chunk)
+            except Exception as e:
+                logger.error("Error removing chunk %d for feed %s: %s", i, feed_name, e)
+                failures.append(f"Remove chunk {i} failed: {e}")
+        return failures
 
     def _get_previous_ips(self, feed_id: int) -> set[str]:
         """Load the previous IP set for a feed from feed_entries table.
@@ -142,56 +152,19 @@ class DiffSyncEngine:
             ).fetchall()
             return {row["ip_address"] for row in rows}
 
-    def _is_ip_exclusive_to_feed(self, ip: str, feed_id: int) -> bool:
-        """Check if an IP is only in this feed and not manually added.
+    def _insert_feed_entries(self, feed_id: int, ips, conn) -> None:
+        """Add rows for IPs to this feed, in the caller's transaction."""
+        conn.executemany(
+            "INSERT OR IGNORE INTO feed_entries (feed_id, ip_address) VALUES (?, ?)",
+            [(feed_id, ip) for ip in ips],
+        )
 
-        An IP is exclusive to a feed if:
-        1. No other feed_entries rows exist for that IP with a different feed_id
-        2. The IP is not in block_entries with added_by NOT starting with 'feed:'
-           (i.e., not manually added)
-
-        Args:
-            ip: The IP address to check.
-            feed_id: The feed ID to check exclusivity against.
-
-        Returns:
-            True if the IP is exclusive to this feed, False otherwise.
-        """
+    def _delete_feed_entries(self, feed_id: int, ips) -> None:
+        """Delete this feed's rows for IPs."""
+        if not ips:
+            return
         with get_db(self.db_path) as conn:
-            # Check if any other feed has this IP
-            other_feed = conn.execute(
-                "SELECT 1 FROM feed_entries WHERE ip_address = ? AND feed_id != ? LIMIT 1",
-                (ip, feed_id),
-            ).fetchone()
-            if other_feed:
-                return False
-
-            # Check if the IP was manually added (added_by not starting with 'feed:')
-            manual_entry = conn.execute(
-                "SELECT 1 FROM block_entries WHERE ip_address = ? AND added_by NOT LIKE 'feed:%' LIMIT 1",
-                (ip,),
-            ).fetchone()
-            if manual_entry:
-                return False
-
-            return True
-
-    def _update_feed_entries(self, feed_id: int, current_ips: set[str]) -> None:
-        """Replace feed_entries for this feed with the current IP set.
-
-        Deletes all existing feed_entries for the feed and inserts the new set.
-
-        Args:
-            feed_id: The database ID of the feed.
-            current_ips: The current set of IPs to store for this feed.
-        """
-        with get_db(self.db_path) as conn:
-            conn.execute(
-                "DELETE FROM feed_entries WHERE feed_id = ?",
-                (feed_id,),
+            conn.executemany(
+                "DELETE FROM feed_entries WHERE feed_id = ? AND ip_address = ?",
+                [(feed_id, ip) for ip in ips],
             )
-            for ip in current_ips:
-                conn.execute(
-                    "INSERT INTO feed_entries (feed_id, ip_address) VALUES (?, ?)",
-                    (feed_id, ip),
-                )

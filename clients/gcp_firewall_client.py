@@ -8,34 +8,76 @@ Adding this client requires:
 2. Register the factory in CLIENT_REGISTRY in services/push_orchestrator.py
 """
 
-import hashlib
 import ipaddress
 import json
 import logging
 import time
+from concurrent import futures
 from typing import Dict, List, Optional
 
+import requests
+from google.auth import exceptions as auth_exceptions
 from google.cloud import compute_v1
 from google.api_core import exceptions as gcp_exceptions
 from google.oauth2 import service_account
 
-from clients.base_client import BaseDeviceClient
+from clients.base_client import BaseDeviceClient, ProbeResult
+from clients.cloud_errors import CALL_LEVEL, device_error, probe_cloud
+from clients.errors import DeviceError
+from clients.rule_names import SOC_RULE_PREFIX, rule_names, same_source
 
 logger = logging.getLogger(__name__)
 
 # GCP VPC firewall default rule limit (quota-based, configurable)
 DEFAULT_RULE_LIMIT = 500
 
-# Rule name prefix for SOC-managed rules
-SOC_RULE_PREFIX = "soc-block-"
-
 # Retry configuration for API throttling
 MAX_RETRIES = 3
 RETRY_DELAYS = [1, 2, 4]  # seconds
 
+# Longest wait for one global operation to complete
+OPERATION_TIMEOUT = 300  # seconds
 
-class GcpFirewallError(Exception):
-    """Raised on GCP Firewall API errors."""
+
+def _kind(exc: Exception) -> str:
+    """The failure kind of a Google SDK error."""
+    if isinstance(exc, DeviceError):
+        return exc.kind
+    if isinstance(exc, gcp_exceptions.GoogleAPICallError):
+        # A full firewall quota arrives as 403, so it is tested before auth
+        text = str(exc).lower()
+        if "quota" in text and "'firewalls'" in text:
+            return "capacity"
+        if "ratelimitexceeded" in text or "rate limit" in text:
+            return "rejected"
+        if isinstance(exc, (gcp_exceptions.Unauthorized,
+                            gcp_exceptions.Forbidden)):
+            return "auth"
+        if isinstance(exc, gcp_exceptions.NotFound):
+            return "config"
+        if isinstance(exc, gcp_exceptions.GatewayTimeout):
+            return "timeout"
+        return "rejected"
+    if isinstance(exc, auth_exceptions.RefreshError):
+        return "auth"
+    if isinstance(exc, auth_exceptions.TransportError):
+        # google-auth wraps the requests errors of a token request
+        cause = exc.__cause__
+        if isinstance(cause, (requests.exceptions.ConnectionError,
+                              requests.exceptions.Timeout)):
+            return _kind(cause)
+    # requests' SSLError is a ConnectionError, so it is tested first
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "config"
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return "unreachable"
+    if isinstance(exc, (requests.exceptions.ReadTimeout, TimeoutError,
+                        gcp_exceptions.RetryError)):
+        return "timeout"
+    if isinstance(exc, (requests.exceptions.ConnectionError, ConnectionError,
+                        auth_exceptions.TransportError)):
+        return "unreachable"
+    return "rejected"
 
 
 class GcpFirewallClient(BaseDeviceClient):
@@ -43,7 +85,7 @@ class GcpFirewallClient(BaseDeviceClient):
 
     Creates ingress deny-all rules for each blocked IP address. Rules are
     named ``soc-block-<ip-hash>`` where the hash is a deterministic SHA-256
-    truncation of the IP address. Supports both IPv4 and IPv6 addresses.
+    truncation of the entry (see :mod:`clients.rule_names`). Supports both IPv4 and IPv6 addresses.
     """
 
     def __init__(self, service_account_json: str,
@@ -61,13 +103,19 @@ class GcpFirewallClient(BaseDeviceClient):
         self.network_name = network_name
         self.capacity_limit = capacity_limit
 
-        sa_info = json.loads(service_account_json)
-        credentials = service_account.Credentials.from_service_account_info(
-            sa_info,
-        )
-        self.firewalls_client = compute_v1.FirewallsClient(
-            credentials=credentials,
-        )
+        try:
+            sa_info = json.loads(service_account_json)
+            credentials = service_account.Credentials.from_service_account_info(
+                sa_info,
+            )
+            self.firewalls_client = compute_v1.FirewallsClient(
+                credentials=credentials,
+            )
+        except (TypeError, ValueError, KeyError, AttributeError,
+                auth_exceptions.GoogleAuthError) as exc:
+            raise DeviceError(
+                "config", "Invalid stored GCP service account: "
+                          f"{type(exc).__name__}") from exc
         logger.info(
             "GcpFirewallClient initialised for project '%s', network '%s'",
             project_id, network_name,
@@ -103,20 +151,17 @@ class GcpFirewallClient(BaseDeviceClient):
 
     @staticmethod
     def rule_name_for_ip(ip_str: str) -> str:
-        """Generate a deterministic rule name for an IP address.
+        """The name a new rule for this entry gets if it is free.
 
-        Uses ``soc-block-<first-8-chars-of-sha256>`` to produce a
-        consistent, collision-resistant name.
+        See :mod:`clients.rule_names`.
 
         Args:
-            ip_str: The IP address (without CIDR suffix).
+            ip_str: The IP address or CIDR.
 
         Returns:
             Rule name like ``soc-block-a1b2c3d4``.
         """
-        bare_ip = ip_str.split("/")[0].strip().lower()
-        ip_hash = hashlib.sha256(bare_ip.encode()).hexdigest()[:8]
-        return f"{SOC_RULE_PREFIX}{ip_hash}"
+        return rule_names(ip_str)[0]
 
     def _network_url(self) -> str:
         """Return the full network URL for the VPC."""
@@ -189,26 +234,34 @@ class GcpFirewallClient(BaseDeviceClient):
             if r.name and r.name.startswith(SOC_RULE_PREFIX)
         ]
 
-    def _find_rule_for_ip(self, rules: List, ip_str: str) -> Optional[object]:
-        """Find an existing SOC-managed rule matching *ip_str*."""
-        rule_name = self.rule_name_for_ip(ip_str)
-        for rule in rules:
-            if rule.name == rule_name:
-                return rule
-        return None
+    def _find_rules_for_ip(self, rules: List, ip_str: str) -> List:
+        """The SOC-managed rules that block exactly *ip_str*."""
+        names = rule_names(ip_str)
+        return [
+            r for r in rules
+            if r.name in names and same_source(getattr(r, "source_ranges", None) or [], ip_str)
+        ]
 
     def _count_soc_rules(self, rules: List) -> int:
         """Count SOC-managed firewall rules."""
         return len(self._soc_managed_rules(rules))
 
     def _wait_for_operation(self, operation):
-        """Wait for a GCP global operation to complete."""
+        """Wait for a GCP global operation, at most ``OPERATION_TIMEOUT`` s.
+
+        Raises:
+            DeviceError: If the operation is still running after that.
+        """
         if operation is None:
             return
         # The compute_v1 insert/delete methods return an ExtendedOperation
         # that supports .result() to block until completion.
         try:
-            operation.result()
+            operation.result(timeout=OPERATION_TIMEOUT)
+        except futures.TimeoutError as exc:
+            raise DeviceError(
+                "timeout", "GCP did not complete the operation within "
+                           f"{OPERATION_TIMEOUT} s") from exc
         except Exception as exc:
             logger.warning("Operation wait error: %s", exc)
             raise
@@ -229,6 +282,9 @@ class GcpFirewallClient(BaseDeviceClient):
 
         Returns:
             Dict with ``success``, ``failed``, and ``skipped`` lists.
+
+        Raises:
+            DeviceError: If the call as a whole failed, or a limit is reached.
         """
         results: Dict = {"success": [], "failed": [], "skipped": []}
         if not ip_addresses:
@@ -239,33 +295,37 @@ class GcpFirewallClient(BaseDeviceClient):
         except Exception as exc:
             logger.error("Failed to list firewall rules for project '%s': %s",
                          self.project_id, exc)
-            for ip in ip_addresses:
-                results["failed"].append({"ip": ip, "error": str(exc)})
-            return results
+            raise device_error(
+                _kind(exc), f"Failed to list firewall rules: {exc}",
+                results) from exc
 
         soc_count = self._count_soc_rules(rules)
+        full = None  # why no more rules can be added
 
         for ip in ip_addresses:
             cidr = self._to_cidr(ip)
-            rule_name = self.rule_name_for_ip(ip)
 
             # Skip already-blocked
-            existing = self._find_rule_for_ip(rules, ip)
-            if existing is not None:
+            if self._find_rules_for_ip(rules, ip):
                 results["skipped"].append(ip)
                 continue
 
             # Capacity check
-            if soc_count >= self.capacity_limit:
-                logger.warning(
-                    "GCP firewall capacity limit reached for project '%s': "
-                    "%d/%d rules",
-                    self.project_id, soc_count, self.capacity_limit,
-                )
+            if full is None and soc_count >= self.capacity_limit:
+                full = (f"Capacity limit reached: "
+                        f"{soc_count}/{self.capacity_limit} rules")
+            if full is not None:
+                logger.warning("GCP project '%s': %s", self.project_id, full)
+                results["failed"].append({"ip": ip, "error": full})
+                continue
+
+            used = {r.name for r in rules}
+            rule_name = next(
+                (n for n in rule_names(ip) if n not in used), None)
+            if rule_name is None:
                 results["failed"].append({
                     "ip": ip,
-                    "error": f"Capacity limit reached: "
-                             f"{soc_count}/{self.capacity_limit} rules",
+                    "error": "Rule name is used by a rule with another source",
                 })
                 continue
 
@@ -292,7 +352,8 @@ class GcpFirewallClient(BaseDeviceClient):
                 results["success"].append(ip)
                 soc_count += 1
                 # Add synthetic rule so subsequent IPs see updated state
-                synthetic = type("Rule", (), {"name": rule_name})()
+                synthetic = type("Rule", (), {
+                    "name": rule_name, "source_ranges": [cidr]})()
                 rules.append(synthetic)
 
             except Exception as exc:
@@ -300,6 +361,16 @@ class GcpFirewallClient(BaseDeviceClient):
                     "Failed to add GCP firewall deny rule for %s: %s",
                     ip, exc,
                 )
+                if isinstance(exc, gcp_exceptions.Conflict):  # already there
+                    results["skipped"].append(ip)
+                    continue
+                kind = _kind(exc)
+                if kind in CALL_LEVEL:
+                    raise device_error(
+                        kind, f"Failed to add GCP firewall deny rule: {exc}",
+                        results) from exc
+                if kind == "capacity":
+                    full = str(exc)
                 results["failed"].append({"ip": ip, "error": str(exc)})
 
         added = len(results["success"])
@@ -310,6 +381,8 @@ class GcpFirewallClient(BaseDeviceClient):
             "%d added, %d skipped, %d failed",
             self.project_id, added, skipped, failed,
         )
+        if full is not None:
+            raise device_error("capacity", full, results)
         return results
 
     def remove_rules_bulk(self, ip_addresses: List[str]) -> Dict:
@@ -322,6 +395,9 @@ class GcpFirewallClient(BaseDeviceClient):
 
         Returns:
             Dict with ``success``, ``failed``, and ``skipped`` lists.
+
+        Raises:
+            DeviceError: If the call as a whole failed, or a limit is reached.
         """
         results: Dict = {"success": [], "failed": [], "skipped": []}
         if not ip_addresses:
@@ -332,34 +408,41 @@ class GcpFirewallClient(BaseDeviceClient):
         except Exception as exc:
             logger.error("Failed to list firewall rules for project '%s': %s",
                          self.project_id, exc)
-            for ip in ip_addresses:
-                results["failed"].append({"ip": ip, "error": str(exc)})
-            return results
+            raise device_error(
+                _kind(exc), f"Failed to list firewall rules: {exc}",
+                results) from exc
 
         for ip in ip_addresses:
-            rule_name = self.rule_name_for_ip(ip)
-
-            existing = self._find_rule_for_ip(rules, ip)
-            if existing is None:
+            existing = self._find_rules_for_ip(rules, ip)
+            if not existing:
                 results["skipped"].append(ip)
                 continue
 
             try:
-                operation = self._api_call_with_retry(
-                    self.firewalls_client.delete,
-                    project=self.project_id,
-                    firewall=rule_name,
-                )
-                self._wait_for_operation(operation)
+                for rule in existing:
+                    operation = self._api_call_with_retry(
+                        self.firewalls_client.delete,
+                        project=self.project_id,
+                        firewall=rule.name,
+                    )
+                    self._wait_for_operation(operation)
+                    rules.remove(rule)
 
                 results["success"].append(ip)
-                rules.remove(existing)
 
             except Exception as exc:
                 logger.error(
                     "Failed to remove GCP firewall deny rule for %s: %s",
                     ip, exc,
                 )
+                if isinstance(exc, gcp_exceptions.NotFound):  # already gone
+                    results["skipped"].append(ip)
+                    continue
+                kind = _kind(exc)
+                if kind in CALL_LEVEL:
+                    raise device_error(
+                        kind, f"Failed to remove GCP firewall deny rule: {exc}",
+                        results) from exc
                 results["failed"].append({"ip": ip, "error": str(exc)})
 
         removed = len(results["success"])
@@ -383,6 +466,10 @@ class GcpFirewallClient(BaseDeviceClient):
             return True
         except Exception:
             return False
+
+    def probe(self) -> ProbeResult:
+        """List the rules and say why that failed, if it did."""
+        return probe_cloud(self._list_firewall_rules, _kind)
 
     def cleanup(self) -> bool:
         """Remove all SOC-managed VPC firewall deny rules.

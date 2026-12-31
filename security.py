@@ -11,6 +11,7 @@ from datetime import timedelta
 from flask import jsonify, redirect, request, session, url_for
 
 from database import get_db
+from services import object_names
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,20 @@ def init_security(app):
             return redirect(url_for("dashboard.index"))
         return _deny("Change the default password first.", 403)
 
+    def _name_error(data, bad):
+        """The device type's naming rule message for a refused name, if it has one."""
+        fields = [f for f in bad if f in NAME_FIELDS]
+        if not fields:
+            return None
+        kind = data.get("device_type")
+        device_id = (request.view_args or {}).get("device_id")
+        if device_id is not None:
+            with get_db(db_path) as conn:
+                row = conn.execute("SELECT device_type FROM managed_devices WHERE id = ?",
+                                   (device_id,)).fetchone()
+            kind = row["device_type"] if row else None
+        return object_names.validate(str(kind or ""), str(data.get(fields[0])).strip())
+
     @app.before_request
     def check_device_fields():
         """Refuse names that could inject extra device CLI commands."""
@@ -132,7 +147,8 @@ def init_security(app):
         if host and not is_cloud and not HOSTNAME_RE.fullmatch(host):
             bad.append("hostname")
         if bad:
-            return _deny(f"Invalid characters in: {', '.join(bad)}", 400)
+            return _deny(_name_error(data, bad)
+                         or f"Invalid characters in: {', '.join(bad)}", 400)
         return None
 
     @app.after_request

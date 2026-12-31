@@ -6,17 +6,27 @@ enable password, and manages a named ACL with deny entries for blocked IPs.
 
 import ipaddress
 import logging
+import re
 import time
 
 import paramiko
 
+from clients.cisco_cli import change_entries, configure, show
+from clients.cli_batch import run_block
+from clients.errors import DeviceError
 from clients.net_security import apply_host_key_policy
+from clients.ssh_errors import bulk_error, device_error, probe_session
+from clients.base_client import ProbeResult
 
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 200
 COMMAND_DELAY = 0.5
 READ_TIMEOUT = 10
+
+# Replies meaning the entry is already as requested
+ALREADY_ADDED = r"already exists"
+ALREADY_REMOVED = r"does not exist|not found"
 
 
 class CiscoIOSError(Exception):
@@ -129,7 +139,7 @@ class CiscoIOSClient:
             EXEC mode.
 
         Raises:
-            CiscoIOSError: If connection or enable mode fails.
+            DeviceError: If the session cannot be opened.
         """
         client = paramiko.SSHClient()
         apply_host_key_policy(client, self.verify_identity, self.legacy_ssh)
@@ -144,30 +154,37 @@ class CiscoIOSClient:
                 allow_agent=False,
             )
         except Exception as e:
-            raise CiscoIOSError(
-                f"SSH connection to {self.host}:{self.port} failed: {e}"
-            ) from e
+            client.close()
+            raise device_error(
+                e, f"SSH connection to {self.host}:{self.port} failed",
+                connecting=True) from e
 
-        shell = client.invoke_shell()
-        shell.settimeout(READ_TIMEOUT)
-        # Wait for initial prompt
-        self._read_until_prompt(shell)
+        try:
+            shell = client.invoke_shell()
+            shell.settimeout(READ_TIMEOUT)
+            # Wait for initial prompt
+            self._read_until_prompt(shell)
 
-        # Enter privileged EXEC mode
-        shell.send("enable\n")
-        time.sleep(COMMAND_DELAY)
-        output = self._read_available(shell)
-        if "assword" in output:
-            shell.send(self.enable_password + "\n")
+            # Enter privileged EXEC mode
+            shell.send("enable\n")
             time.sleep(COMMAND_DELAY)
             output = self._read_available(shell)
+            if "assword" in output:
+                shell.send(self.enable_password + "\n")
+                time.sleep(COMMAND_DELAY)
+                output = self._read_available(shell)
 
-        if "#" not in output:
+            if "#" not in output:
+                if shell.closed:
+                    raise EOFError("connection closed by the device")
+                # No reply at all is a slow device, not a wrong password
+                raise DeviceError(
+                    "auth" if output.strip() else "timeout",
+                    f"Failed to enter privileged EXEC mode on {self.host} "
+                    "— check enable password")
+        except Exception as e:
             client.close()
-            raise CiscoIOSError(
-                f"Failed to enter privileged EXEC mode on {self.host} "
-                "— check enable password"
-            )
+            raise device_error(e, f"Cisco IOS session setup failed on {self.host}") from e
 
         return client, shell
 
@@ -203,24 +220,43 @@ class CiscoIOSClient:
                 output += chunk
                 if output.rstrip().endswith(">") or output.rstrip().endswith("#"):
                     break
+            elif shell.closed:
+                raise EOFError("connection closed by the device")
             else:
                 time.sleep(0.1)
         return output
 
-    def _send_command(self, shell, command: str) -> str:
-        """Send a command and read the output until the next prompt.
+    def _open_session(self) -> tuple:
+        """Return ``(client, shell)`` in privileged EXEC mode, paging off."""
+        client, shell = self._get_ssh_shell()
+        try:
+            run_block(shell, ["terminal length 0"], READ_TIMEOUT)
+        except Exception:
+            client.close()
+            raise
+        return client, shell
 
-        Args:
-            shell: Paramiko channel in privileged EXEC mode.
-            command: CLI command to send.
-
-        Returns:
-            Command output (excluding the prompt line).
-        """
-        shell.send(command + "\n")
-        time.sleep(COMMAND_DELAY)
-        output = self._read_until_prompt(shell)
-        return output
+    def _change_rules(self, ip_addresses: list, prefix: str, present: str,
+                      results: dict) -> None:
+        """Add (*prefix* "") or remove ("no ") the ACL entries for the IPs."""
+        ipv4 = [ip for ip in ip_addresses if not self._is_ipv6(ip)]
+        ipv6 = [ip for ip in ip_addresses if self._is_ipv6(ip)]
+        groups = (
+            (f"ip access-list extended {self.acl_name}", ipv4,
+             self._ip_to_acl_entry),
+            (f"ipv6 access-list {self.acl_name}_V6", ipv6,
+             self._ipv6_to_acl_entry),
+        )
+        client, shell = self._open_session()
+        try:
+            for header, ips, to_entry in groups:
+                for i in range(0, len(ips), BATCH_SIZE):
+                    entries = [(ip, prefix + to_entry(ip))
+                               for ip in ips[i:i + BATCH_SIZE]]
+                    change_entries(shell, header, entries, present, results,
+                                   READ_TIMEOUT)
+        finally:
+            client.close()
 
     def add_rules_bulk(self, ip_addresses: list) -> dict:
         """Add deny entries to the named ACL(s) for each IP.
@@ -239,87 +275,10 @@ class CiscoIOSClient:
         if not ip_addresses:
             return results
 
-        ipv4_ips = [ip for ip in ip_addresses if not self._is_ipv6(ip)]
-        ipv6_ips = [ip for ip in ip_addresses if self._is_ipv6(ip)]
-
         try:
-            client, shell = self._get_ssh_shell()
-            try:
-                # --- IPv4 batches ---
-                for i in range(0, len(ipv4_ips), BATCH_SIZE):
-                    batch = ipv4_ips[i:i + BATCH_SIZE]
-                    try:
-                        self._send_command(shell, "configure terminal")
-                        self._send_command(
-                            shell,
-                            f"ip access-list extended {self.acl_name}"
-                        )
-                        for ip in batch:
-                            try:
-                                acl_cmd = self._ip_to_acl_entry(ip)
-                                output = self._send_command(shell, acl_cmd)
-                                if "%" in output and "Invalid" in output:
-                                    results["failed"].append(
-                                        {"ip": ip, "error": output.strip()}
-                                    )
-                                else:
-                                    results["success"].append(ip)
-                            except Exception as e:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
-                                )
-                        self._send_command(shell, "exit")
-                        self._send_command(shell, "exit")
-                    except Exception as e:
-                        for ip in batch:
-                            if ip not in results["success"] and \
-                               ip not in [f["ip"] for f in results["failed"]]:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
-                                )
-
-                # --- IPv6 batches ---
-                for i in range(0, len(ipv6_ips), BATCH_SIZE):
-                    batch = ipv6_ips[i:i + BATCH_SIZE]
-                    try:
-                        self._send_command(shell, "configure terminal")
-                        self._send_command(
-                            shell,
-                            f"ipv6 access-list {self.acl_name}_V6"
-                        )
-                        for ip in batch:
-                            try:
-                                acl_cmd = self._ipv6_to_acl_entry(ip)
-                                output = self._send_command(shell, acl_cmd)
-                                if "%" in output and "Invalid" in output:
-                                    results["failed"].append(
-                                        {"ip": ip, "error": output.strip()}
-                                    )
-                                else:
-                                    results["success"].append(ip)
-                            except Exception as e:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
-                                )
-                        self._send_command(shell, "exit")
-                        self._send_command(shell, "exit")
-                    except Exception as e:
-                        for ip in batch:
-                            if ip not in results["success"] and \
-                               ip not in [f["ip"] for f in results["failed"]]:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
-                                )
-            finally:
-                client.close()
+            self._change_rules(ip_addresses, "", ALREADY_ADDED, results)
         except Exception as e:
-            processed = (
-                set(results["success"])
-                | {f["ip"] for f in results["failed"]}
-            )
-            for ip in ip_addresses:
-                if ip not in processed:
-                    results["failed"].append({"ip": ip, "error": str(e)})
+            raise bulk_error(e, f"Cisco IOS add failed on {self.host}", results) from e
 
         added = len(results["success"])
         failed = len(results["failed"])
@@ -344,91 +303,10 @@ class CiscoIOSClient:
         if not ip_addresses:
             return results
 
-        ipv4_ips = [ip for ip in ip_addresses if not self._is_ipv6(ip)]
-        ipv6_ips = [ip for ip in ip_addresses if self._is_ipv6(ip)]
-
         try:
-            client, shell = self._get_ssh_shell()
-            try:
-                # --- IPv4 batches ---
-                for i in range(0, len(ipv4_ips), BATCH_SIZE):
-                    batch = ipv4_ips[i:i + BATCH_SIZE]
-                    try:
-                        self._send_command(shell, "configure terminal")
-                        self._send_command(
-                            shell,
-                            f"ip access-list extended {self.acl_name}"
-                        )
-                        for ip in batch:
-                            try:
-                                acl_cmd = self._ip_to_acl_entry(ip)
-                                output = self._send_command(
-                                    shell, f"no {acl_cmd}"
-                                )
-                                if "%" in output and "Invalid" in output:
-                                    results["failed"].append(
-                                        {"ip": ip, "error": output.strip()}
-                                    )
-                                else:
-                                    results["success"].append(ip)
-                            except Exception as e:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
-                                )
-                        self._send_command(shell, "exit")
-                        self._send_command(shell, "exit")
-                    except Exception as e:
-                        for ip in batch:
-                            if ip not in results["success"] and \
-                               ip not in [f["ip"] for f in results["failed"]]:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
-                                )
-
-                # --- IPv6 batches ---
-                for i in range(0, len(ipv6_ips), BATCH_SIZE):
-                    batch = ipv6_ips[i:i + BATCH_SIZE]
-                    try:
-                        self._send_command(shell, "configure terminal")
-                        self._send_command(
-                            shell,
-                            f"ipv6 access-list {self.acl_name}_V6"
-                        )
-                        for ip in batch:
-                            try:
-                                acl_cmd = self._ipv6_to_acl_entry(ip)
-                                output = self._send_command(
-                                    shell, f"no {acl_cmd}"
-                                )
-                                if "%" in output and "Invalid" in output:
-                                    results["failed"].append(
-                                        {"ip": ip, "error": output.strip()}
-                                    )
-                                else:
-                                    results["success"].append(ip)
-                            except Exception as e:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
-                                )
-                        self._send_command(shell, "exit")
-                        self._send_command(shell, "exit")
-                    except Exception as e:
-                        for ip in batch:
-                            if ip not in results["success"] and \
-                               ip not in [f["ip"] for f in results["failed"]]:
-                                results["failed"].append(
-                                    {"ip": ip, "error": str(e)}
-                                )
-            finally:
-                client.close()
+            self._change_rules(ip_addresses, "no ", ALREADY_REMOVED, results)
         except Exception as e:
-            processed = (
-                set(results["success"])
-                | {f["ip"] for f in results["failed"]}
-            )
-            for ip in ip_addresses:
-                if ip not in processed:
-                    results["failed"].append({"ip": ip, "error": str(e)})
+            raise bulk_error(e, f"Cisco IOS remove failed on {self.host}", results) from e
 
         removed = len(results["success"])
         failed = len(results["failed"])
@@ -437,6 +315,11 @@ class CiscoIOSClient:
             self.host, removed, failed,
         )
         return results
+
+    def probe(self) -> ProbeResult:
+        """Log in and say why that failed, if it did."""
+        return probe_session(lambda: self._get_ssh_shell()[0].close(),
+                             f"Health check failed on {self.host}")
 
     def check_health(self) -> bool:
         """Verify SSH connectivity and privileged EXEC access.
@@ -447,12 +330,22 @@ class CiscoIOSClient:
         Returns:
             True if connection and enable mode succeed, False otherwise.
         """
+        return self.probe().kind is None
+
+    def object_exists(self) -> bool:
+        """True if either ACL of this name is configured."""
+        client, shell = self._open_session()
         try:
-            client, shell = self._get_ssh_shell()
+            output = show(shell, "show running-config | include access-list",
+                          READ_TIMEOUT)
+        finally:
             client.close()
-            return True
-        except Exception:
-            return False
+        names = (rf"ip access-list extended {re.escape(self.acl_name)}",
+                 rf"ipv6 access-list {re.escape(self.acl_name)}_V6")
+        return any(re.search(rf"^{n}\s*$", output, re.M) for n in names)
+
+    def remove_object(self) -> None:
+        self.cleanup()
 
     def cleanup(self) -> bool:
         """Remove all SOC-managed entries from the ACL(s).
@@ -464,16 +357,12 @@ class CiscoIOSClient:
             True if cleanup succeeded, False otherwise.
         """
         try:
-            client, shell = self._get_ssh_shell()
+            client, shell = self._open_session()
             try:
-                self._send_command(shell, "configure terminal")
-                self._send_command(
-                    shell, f"no ip access-list extended {self.acl_name}"
-                )
-                self._send_command(
-                    shell, f"no ipv6 access-list {self.acl_name}_V6"
-                )
-                self._send_command(shell, "exit")
+                configure(shell, [
+                    f"no ip access-list extended {self.acl_name}",
+                    f"no ipv6 access-list {self.acl_name}_V6",
+                ], READ_TIMEOUT)
                 logger.info(
                     "Cleaned up ACL '%s' (v4+v6) on %s",
                     self.acl_name, self.host,

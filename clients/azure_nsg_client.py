@@ -9,18 +9,24 @@ Adding this client requires:
 2. Register the factory in CLIENT_REGISTRY in services/push_orchestrator.py
 """
 
-import hashlib
 import ipaddress
 import logging
 import time
 from typing import Dict, List, Optional
 
+import requests
 from azure.identity import ClientSecretCredential
 from azure.mgmt.network import NetworkManagementClient
 from azure.mgmt.network.models import SecurityRule
-from azure.core.exceptions import HttpResponseError, ClientAuthenticationError
+from azure.core.exceptions import (
+    ClientAuthenticationError, HttpResponseError, ServiceRequestError,
+    ServiceResponseError, ServiceResponseTimeoutError,
+)
 
-from clients.base_client import BaseDeviceClient
+from clients.base_client import BaseDeviceClient, ProbeResult
+from clients.cloud_errors import CALL_LEVEL, device_error, probe_cloud
+from clients.errors import DeviceError
+from clients.rule_names import SOC_RULE_PREFIX, rule_names, same_source
 
 logger = logging.getLogger(__name__)
 
@@ -31,16 +37,45 @@ DEFAULT_RULE_LIMIT = 1000
 SOC_PRIORITY_MIN = 100
 SOC_PRIORITY_MAX = 4096
 
-# Rule name prefix for SOC-managed rules
-SOC_RULE_PREFIX = "soc-block-"
-
 # Retry configuration for API throttling
 MAX_RETRIES = 3
 RETRY_DELAYS = [1, 2, 4]  # seconds
 
+# Longest wait for one rule change to complete
+OPERATION_TIMEOUT = 300  # seconds
 
-class AzureNsgError(Exception):
-    """Raised on Azure NSG API errors."""
+
+# Parts of the ARM error codes reported for a full NSG or an exhausted quota
+_LIMIT_CODES = ("limitreached", "limitexceeded", "quotaexceeded", "countlimit")
+
+
+def _kind(exc: Exception) -> str:
+    """The failure kind of an Azure SDK error."""
+    if isinstance(exc, DeviceError):
+        return exc.kind
+    if isinstance(exc, ClientAuthenticationError):
+        # azure-identity wraps token request failures, network ones included
+        cause = exc.__cause__
+        if isinstance(cause, (ServiceRequestError, ServiceResponseError)):
+            return _kind(cause)
+        return "auth"
+    if isinstance(exc, HttpResponseError):
+        if exc.status_code in (401, 403):
+            return "auth"
+        if exc.status_code == 404:
+            return "config"
+        code = str(getattr(exc.error, "code", "") or "").lower()
+        if exc.status_code != 429 and any(c in code for c in _LIMIT_CODES):
+            return "capacity"
+        return "rejected"
+    if isinstance(getattr(exc, "inner_exception", None),
+                  requests.exceptions.SSLError):
+        return "config"
+    if isinstance(exc, ServiceResponseTimeoutError):
+        return "timeout"
+    if isinstance(exc, (ServiceRequestError, ServiceResponseError)):
+        return "unreachable"
+    return "rejected"
 
 
 class AzureNsgClient(BaseDeviceClient):
@@ -48,7 +83,7 @@ class AzureNsgClient(BaseDeviceClient):
 
     Creates inbound deny-all rules for each blocked IP address. Rules are
     named ``soc-block-<ip-hash>`` where the hash is a deterministic SHA-256
-    truncation of the IP address. Supports both IPv4 and IPv6 addresses.
+    truncation of the entry (see :mod:`clients.rule_names`). Supports both IPv4 and IPv6 addresses.
     """
 
     def __init__(self, tenant_id: str, client_id: str,
@@ -68,14 +103,19 @@ class AzureNsgClient(BaseDeviceClient):
         self.resource_group = resource_group
         self.nsg_name = nsg_name
 
-        credential = ClientSecretCredential(
-            tenant_id=tenant_id,
-            client_id=client_id,
-            client_secret=client_secret,
-        )
-        self.network_client = NetworkManagementClient(
-            credential, subscription_id,
-        )
+        try:
+            credential = ClientSecretCredential(
+                tenant_id=tenant_id,
+                client_id=client_id,
+                client_secret=client_secret,
+            )
+            self.network_client = NetworkManagementClient(
+                credential, subscription_id,
+            )
+        except (TypeError, ValueError) as exc:
+            raise DeviceError(
+                "config", "Invalid stored Azure credentials or settings: "
+                          f"{type(exc).__name__}") from exc
         logger.info(
             "AzureNsgClient initialised for NSG '%s' in resource group '%s'",
             nsg_name, resource_group,
@@ -111,21 +151,17 @@ class AzureNsgClient(BaseDeviceClient):
 
     @staticmethod
     def rule_name_for_ip(ip_str: str) -> str:
-        """Generate a deterministic rule name for an IP address.
+        """The name a new rule for this entry gets if it is free.
 
-        Uses ``soc-block-<first-8-chars-of-sha256>`` to produce a
-        consistent, collision-resistant name.
+        See :mod:`clients.rule_names`.
 
         Args:
-            ip_str: The IP address (without CIDR suffix).
+            ip_str: The IP address or CIDR.
 
         Returns:
             Rule name like ``soc-block-a1b2c3d4``.
         """
-        # Normalise: strip CIDR, lowercase
-        bare_ip = ip_str.split("/")[0].strip().lower()
-        ip_hash = hashlib.sha256(bare_ip.encode()).hexdigest()[:8]
-        return f"{SOC_RULE_PREFIX}{ip_hash}"
+        return rule_names(ip_str)[0]
 
     def _api_call_with_retry(self, func, *args, **kwargs):
         """Execute an Azure API call with exponential backoff on throttling.
@@ -167,19 +203,13 @@ class AzureNsgClient(BaseDeviceClient):
             The NSG object.
 
         Raises:
-            AzureNsgError: If the NSG is not found.
+            HttpResponseError: If the NSG cannot be read.
         """
-        try:
-            return self._api_call_with_retry(
-                self.network_client.network_security_groups.get,
-                self.resource_group,
-                self.nsg_name,
-            )
-        except HttpResponseError as exc:
-            raise AzureNsgError(
-                f"NSG '{self.nsg_name}' not found in resource group "
-                f"'{self.resource_group}': {exc}"
-            ) from exc
+        return self._api_call_with_retry(
+            self.network_client.network_security_groups.get,
+            self.resource_group,
+            self.nsg_name,
+        )
 
     def _get_existing_rules(self) -> List:
         """Return the current security rules on the NSG."""
@@ -193,13 +223,33 @@ class AzureNsgClient(BaseDeviceClient):
             if r.name and r.name.startswith(SOC_RULE_PREFIX)
         ]
 
-    def _find_rule_for_ip(self, rules: List, ip_str: str) -> Optional[object]:
-        """Find an existing SOC-managed rule matching *ip_str*."""
-        rule_name = self.rule_name_for_ip(ip_str)
-        for rule in rules:
-            if rule.name == rule_name:
-                return rule
-        return None
+    @staticmethod
+    def _sources(rule) -> List[str]:
+        """The source prefixes of an NSG rule, in either of its two fields."""
+        return [getattr(rule, "source_address_prefix", None),
+                *(getattr(rule, "source_address_prefixes", None) or [])]
+
+    def _find_rules_for_ip(self, rules: List, ip_str: str) -> List:
+        """The SOC-managed rules that block exactly *ip_str*."""
+        names = rule_names(ip_str)
+        return [
+            r for r in rules
+            if r.name in names and same_source(self._sources(r), ip_str)
+        ]
+
+    @staticmethod
+    def _wait(poller) -> None:
+        """Wait for a rule change, at most ``OPERATION_TIMEOUT`` seconds.
+
+        Raises:
+            DeviceError: If the change is still running after that.
+        """
+        poller.result(timeout=OPERATION_TIMEOUT)
+        # result() also returns, without raising, when the wait runs out
+        if not poller.done():
+            raise DeviceError(
+                "timeout", "Azure did not complete the change within "
+                           f"{OPERATION_TIMEOUT} s")
 
     def _next_priority(self, rules: List) -> Optional[int]:
         """Find the next available priority in the SOC-managed range.
@@ -237,6 +287,9 @@ class AzureNsgClient(BaseDeviceClient):
 
         Returns:
             Dict with ``success``, ``failed``, and ``skipped`` lists.
+
+        Raises:
+            DeviceError: If the call as a whole failed, or a limit is reached.
         """
         results: Dict = {"success": [], "failed": [], "skipped": []}
         if not ip_addresses:
@@ -247,39 +300,38 @@ class AzureNsgClient(BaseDeviceClient):
         except Exception as exc:
             logger.error("Failed to get NSG rules for '%s': %s",
                          self.nsg_name, exc)
-            for ip in ip_addresses:
-                results["failed"].append({"ip": ip, "error": str(exc)})
-            return results
+            raise device_error(
+                _kind(exc), f"Failed to get NSG rules: {exc}", results) from exc
 
+        full = None  # why no more rules can be added
         for ip in ip_addresses:
             cidr = self._to_cidr(ip)
-            rule_name = self.rule_name_for_ip(ip)
 
             # Skip already-blocked
-            existing = self._find_rule_for_ip(rules, ip)
-            if existing is not None:
+            if self._find_rules_for_ip(rules, ip):
                 results["skipped"].append(ip)
                 continue
 
             # Capacity check
             rule_count = self._count_rules(rules)
-            if rule_count >= DEFAULT_RULE_LIMIT:
-                logger.warning(
-                    "NSG '%s' capacity limit reached: %d/%d rules",
-                    self.nsg_name, rule_count, DEFAULT_RULE_LIMIT,
-                )
-                results["failed"].append({
-                    "ip": ip,
-                    "error": f"Capacity limit reached: "
-                             f"{rule_count}/{DEFAULT_RULE_LIMIT} rules",
-                })
+            priority = self._next_priority(rules)
+            if full is None and rule_count >= DEFAULT_RULE_LIMIT:
+                full = (f"Capacity limit reached: "
+                        f"{rule_count}/{DEFAULT_RULE_LIMIT} rules")
+            elif full is None and priority is None:
+                full = "No available SOC priority numbers"
+            if full is not None:
+                logger.warning("NSG '%s': %s", self.nsg_name, full)
+                results["failed"].append({"ip": ip, "error": full})
                 continue
 
-            priority = self._next_priority(rules)
-            if priority is None:
+            used = {r.name for r in rules}
+            rule_name = next(
+                (n for n in rule_names(ip) if n not in used), None)
+            if rule_name is None:
                 results["failed"].append({
                     "ip": ip,
-                    "error": "No available SOC priority numbers",
+                    "error": "Rule name is used by a rule with another source",
                 })
                 continue
 
@@ -303,13 +355,14 @@ class AzureNsgClient(BaseDeviceClient):
                     rule_name,
                     rule_params,
                 )
-                poller.result()  # Wait for completion
+                self._wait(poller)
 
                 results["success"].append(ip)
                 # Add a synthetic rule so subsequent IPs see updated state
                 synthetic = type("Rule", (), {
                     "name": rule_name,
                     "priority": priority,
+                    "source_address_prefix": cidr,
                 })()
                 rules.append(synthetic)
 
@@ -317,6 +370,13 @@ class AzureNsgClient(BaseDeviceClient):
                 logger.error(
                     "Failed to add NSG deny rule for %s: %s", ip, exc,
                 )
+                kind = _kind(exc)
+                if kind in CALL_LEVEL:
+                    raise device_error(
+                        kind, f"Failed to add NSG deny rule: {exc}",
+                        results) from exc
+                if kind == "capacity":
+                    full = str(exc)
                 results["failed"].append({"ip": ip, "error": str(exc)})
 
         added = len(results["success"])
@@ -326,6 +386,8 @@ class AzureNsgClient(BaseDeviceClient):
             "Bulk NSG add on '%s': %d added, %d skipped, %d failed",
             self.nsg_name, added, skipped, failed,
         )
+        if full is not None:
+            raise device_error("capacity", full, results)
         return results
 
     def remove_rules_bulk(self, ip_addresses: List[str]) -> Dict:
@@ -338,6 +400,9 @@ class AzureNsgClient(BaseDeviceClient):
 
         Returns:
             Dict with ``success``, ``failed``, and ``skipped`` lists.
+
+        Raises:
+            DeviceError: If the call as a whole failed, or a limit is reached.
         """
         results: Dict = {"success": [], "failed": [], "skipped": []}
         if not ip_addresses:
@@ -348,34 +413,40 @@ class AzureNsgClient(BaseDeviceClient):
         except Exception as exc:
             logger.error("Failed to get NSG rules for '%s': %s",
                          self.nsg_name, exc)
-            for ip in ip_addresses:
-                results["failed"].append({"ip": ip, "error": str(exc)})
-            return results
+            raise device_error(
+                _kind(exc), f"Failed to get NSG rules: {exc}", results) from exc
 
         for ip in ip_addresses:
-            rule_name = self.rule_name_for_ip(ip)
-
-            existing = self._find_rule_for_ip(rules, ip)
-            if existing is None:
+            existing = self._find_rules_for_ip(rules, ip)
+            if not existing:
                 results["skipped"].append(ip)
                 continue
 
             try:
-                poller = self._api_call_with_retry(
-                    self.network_client.security_rules.begin_delete,
-                    self.resource_group,
-                    self.nsg_name,
-                    rule_name,
-                )
-                poller.result()  # Wait for completion
+                for rule in existing:
+                    poller = self._api_call_with_retry(
+                        self.network_client.security_rules.begin_delete,
+                        self.resource_group,
+                        self.nsg_name,
+                        rule.name,
+                    )
+                    self._wait(poller)
+                    rules.remove(rule)
 
                 results["success"].append(ip)
-                rules.remove(existing)
 
             except Exception as exc:
                 logger.error(
                     "Failed to remove NSG deny rule for %s: %s", ip, exc,
                 )
+                if getattr(exc, "status_code", None) == 404:  # already gone
+                    results["skipped"].append(ip)
+                    continue
+                kind = _kind(exc)
+                if kind in CALL_LEVEL:
+                    raise device_error(
+                        kind, f"Failed to remove NSG deny rule: {exc}",
+                        results) from exc
                 results["failed"].append({"ip": ip, "error": str(exc)})
 
         removed = len(results["success"])
@@ -399,6 +470,10 @@ class AzureNsgClient(BaseDeviceClient):
         except Exception:
             return False
 
+    def probe(self) -> ProbeResult:
+        """Read the NSG and say why that failed, if it did."""
+        return probe_cloud(self._get_nsg, _kind)
+
     def cleanup(self) -> bool:
         """Remove all SOC-managed NSG deny rules.
 
@@ -419,7 +494,7 @@ class AzureNsgClient(BaseDeviceClient):
                         self.nsg_name,
                         rule.name,
                     )
-                    poller.result()
+                    self._wait(poller)
                 except Exception as exc:
                     logger.error(
                         "Failed to delete NSG rule '%s': %s",

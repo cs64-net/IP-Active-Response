@@ -5,7 +5,10 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import traceback
+from datetime import timedelta
+from logging.handlers import RotatingFileHandler
 
 import click
 from flask import Flask, flash, render_template
@@ -14,6 +17,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from config import Config
 from database import get_db, init_db
 from security import init_security
+from services import clock, settings
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +26,11 @@ _status_monitor = None
 _queue_processor = None
 _reconciliation_scheduler = None
 _alert_forwarder = None
+
+RECONCILIATION_TICK_SECONDS = 5
+
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUPS = 5
 
 
 def _configure_logging():
@@ -41,10 +50,42 @@ def _configure_logging():
         level=logging.INFO,
         format=fmt,
         handlers=[
-            logging.FileHandler(log_path),
+            # A file already over the limit is renamed to .1 at the first record
+            RotatingFileHandler(log_path, maxBytes=LOG_MAX_BYTES,
+                                backupCount=LOG_BACKUPS, encoding="utf-8"),
             logging.StreamHandler(),
         ],
     )
+    # These libraries log every job run and SSH session at INFO
+    for name in ("apscheduler", "paramiko"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def _reconciliation_tick(engine, db_path):
+    """Return a job that runs *engine* once ``reconciliation_interval`` has passed.
+
+    The interval is read on every tick, so a saved value moves the next run to
+    the previous run plus the new delay. The first run is one interval after
+    start-up.
+    """
+    last_run = clock.now()
+    running = threading.Lock()
+
+    def tick():
+        nonlocal last_run
+        if not running.acquire(blocking=False):
+            return
+        try:
+            with get_db(db_path) as conn:
+                interval = settings.read_setting(conn, "reconciliation_interval")
+            now = clock.now()
+            if now - last_run >= timedelta(seconds=interval):
+                last_run = now
+                engine.run_reconciliation()
+        finally:
+            running.release()
+
+    return tick
 
 
 def create_app(config_class=Config):
@@ -98,20 +139,7 @@ def create_app(config_class=Config):
     # Start StatusMonitor background scheduler
     from services.status_monitor import StatusMonitor
 
-    monitor_interval = Config.MONITOR_INTERVAL
-    try:
-        with get_db(db_path) as conn:
-            row = conn.execute(
-                "SELECT monitor_interval FROM app_settings WHERE id = 1"
-            ).fetchone()
-            if row:
-                monitor_interval = row["monitor_interval"]
-    except Exception:
-        logger.warning("Could not read monitor interval from DB, using default")
-
-    _status_monitor = StatusMonitor(
-        db_path=db_path, interval_seconds=monitor_interval
-    )
+    _status_monitor = StatusMonitor(db_path=db_path)
     _status_monitor.start()
 
     # Start QueueProcessor for background operation queue processing
@@ -125,24 +153,13 @@ def create_app(config_class=Config):
     from services.reconciliation_engine import ReconciliationEngine
     from services.rules_engine import cleanup_audit_log
 
-    reconciliation_interval = 900
-    try:
-        with get_db(db_path) as conn:
-            row = conn.execute(
-                "SELECT reconciliation_interval FROM app_settings WHERE id = 1"
-            ).fetchone()
-            if row and row["reconciliation_interval"]:
-                reconciliation_interval = row["reconciliation_interval"]
-    except Exception:
-        logger.warning("Could not read reconciliation interval from DB, using default")
-
-    reconciliation_engine = ReconciliationEngine(db_path=db_path)
     _reconciliation_scheduler = BackgroundScheduler()
     _reconciliation_scheduler.add_job(
-        reconciliation_engine.run_reconciliation,
+        _reconciliation_tick(ReconciliationEngine(db_path=db_path), db_path),
         "interval",
-        seconds=reconciliation_interval,
+        seconds=RECONCILIATION_TICK_SECONDS,
         id="reconciliation_engine",
+        max_instances=2,  # a tick during a long run returns at once, without a warning
     )
     _reconciliation_scheduler.add_job(
         lambda: cleanup_audit_log(db_path),

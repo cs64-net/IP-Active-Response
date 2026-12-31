@@ -4,8 +4,6 @@
 {% block extra_head %}
 <style>
     .device-card {
-        animation: fadeInUp 0.4s ease forwards;
-        opacity: 0;
         border-radius: 1rem;
         border: 1px solid rgba(255,255,255,0.06);
         transition: transform 0.25s ease, box-shadow 0.25s ease;
@@ -98,9 +96,9 @@
 
 {% block content %}
 {# ── Compute summary counts from devices list ── #}
-{% set total_count = devices | length %}
-{% set online_count = devices | selectattr('status', 'equalto', 'online') | list | length %}
-{% set offline_count = devices | selectattr('status', 'equalto', 'offline') | list | length %}
+{% set total_count = counts.total %}
+{% set online_count = counts.online %}
+{% set offline_count = counts.offline %}
 
 <!-- Page Header with action buttons -->
 <div class="page-header">
@@ -139,6 +137,33 @@
 </div>
 {% endif %}
 
+<!-- Device status list: state counts, offline devices and Initial_Sync progress -->
+{% if total_count > 0 %}
+<div class="card mb-4" id="deviceStatusPanel" style="border-radius:1rem;border:1px solid rgba(255,255,255,0.06);">
+    <div class="card-body">
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+            <h6 class="mb-0 me-auto"><i class="bi bi-activity me-2"></i>Device status</h6>
+            <button type="button" class="btn btn-sm btn-outline-success device-state-count" data-state="online">Online <span class="badge bg-success ms-1" id="state-online">0</span></button>
+            <button type="button" class="btn btn-sm btn-outline-danger device-state-count" data-state="offline">Offline <span class="badge bg-danger ms-1" id="state-offline">0</span></button>
+            <button type="button" class="btn btn-sm btn-outline-warning device-state-count" data-state="unknown">Unknown <span class="badge bg-warning text-dark ms-1" id="state-unknown">0</span></button>
+        </div>
+        <div id="deviceStatusList"></div>
+    </div>
+</div>
+{% endif %}
+
+{% if pager %}
+<!-- Above the Summary_Threshold the cards are searched and paged -->
+<form method="get" action="{{ url_for('devices.devices_page') }}" class="d-flex flex-wrap gap-2 align-items-center mb-3" id="cardSearch">
+    <input type="search" class="form-control form-control-sm w-auto" name="search" value="{{ pager.search }}" placeholder="Search device cards" aria-label="Search device cards">
+    <button type="submit" class="btn btn-sm btn-outline-primary">Search</button>
+    {% if pager.search %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('devices.devices_page') }}">Show all</a>{% endif %}
+    <span class="small text-muted ms-auto">{% if pager.total %}{{ pager.total }} device(s), page {{ pager.page }} of {{ pager.pages }}{% else %}No devices match the search.{% endif %}</span>
+    {% if pager.page > 1 %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('devices.devices_page', search=pager.search or None, page=pager.page - 1) }}">Previous</a>{% endif %}
+    {% if pager.page < pager.pages %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('devices.devices_page', search=pager.search or None, page=pager.page + 1) }}">Next</a>{% endif %}
+</form>
+<div id="refreshSummary" class="small mb-2" role="status"></div>
+{% endif %}
 <!-- Device Cards Grid Container -->
 {% if total_count > 0 %}
 <div class="devices-grid" id="devicesGrid">
@@ -187,15 +212,15 @@
 
     {% for device in devices %}
     {% set dev_icon = icon_map.get(device.device_type, {'icon': 'bi-hdd-network', 'color': 'text-secondary'}) %}
-    <div class="card device-card" data-device-id="{{ device.id }}" style="animation-delay: {{ loop.index0 * 0.05 }}s">
+    <div class="card device-card" data-device-id="{{ device.id }}">
         <div class="card-body">
             <!-- Device icon and name -->
             <div class="d-flex align-items-center mb-3">
                 <i class="bi {{ dev_icon.icon }} {{ dev_icon.color }} me-2" style="font-size:1.5rem;"></i>
                 <div class="flex-grow-1 min-width-0">
-                    <h6 class="mb-0 text-truncate device-name">{{ device.friendly_name or device.hostname }}</h6>
+                    <h6 class="mb-0 text-truncate device-name" title="{{ device.friendly_name or device.hostname }}">{{ device.friendly_name or device.hostname }}</h6>
                     {% if device.friendly_name %}
-                    <small class="text-muted text-truncate d-block">{{ device.hostname }}</small>
+                    <small class="text-muted text-truncate d-block" title="{{ device.hostname }}">{{ device.hostname }}</small>
                     {% endif %}
                 </div>
             </div>
@@ -212,6 +237,8 @@
             <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>Address-set: <code>{{ device.group_name or 'SOC_BLOCKLIST' }}</code> — reference in a security policy</div>
             {% elif device.device_type == 'juniper_mx' and device.block_method == 'address_group' %}
             <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>Prefix-list: <code>{{ device.group_name or 'SOC_BLOCKLIST' }}</code> — reference in a firewall filter</div>
+            {% elif device.device_type == 'pfsense' and device.block_method == 'floating_rule' %}
+            <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>Alias: <code>{{ device.group_name or 'SOC_BLOCKLIST' }}</code>, used by the floating rules</div>
             {% elif device.device_type == 'checkpoint' %}
             <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>Network group: <code>{{ device.group_name or 'SOC_BLOCKLIST' }}</code> — reference in a security policy</div>
             {% elif device.device_type in ('fortinet', 'palo_alto') %}
@@ -224,6 +251,23 @@
             <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>Network lists: <code>{{ device.group_name or 'SOC_BLOCKLIST' }}</code> (IPv4) and <code>{{ device.group_name or 'SOC_BLOCKLIST' }}_V6</code> (IPv6)</div>
             {% elif device.device_type == 'aws_waf' %}
             <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>IP sets: <code>{{ device.ipv4_group_name or (device.cloud_resource_id ~ '-ipv4') }}</code> (IPv4) and <code>{{ device.ipv6_group_name or (device.cloud_resource_id ~ '-ipv6') }}</code> (IPv6)</div>
+            {% endif %}
+
+            {% if device.old_object_name %}
+            <div class="alert alert-warning small py-2 mb-2">
+                Name change incomplete. The old object <code>{{ device.old_object_name }}</code> still receives blocks.
+                Update your references to it, then remove it.
+                <form method="POST" action="{{ url_for('devices.remove_old_object', device_id=device.id) }}" class="mt-2">
+                    <button type="submit" class="btn btn-sm btn-outline-warning">References updated, remove old object</button>
+                </form>
+            </div>
+            {% endif %}
+            {% if device.protected is not none %}
+            <div class="small text-body-secondary mb-2 device-protected">
+                <i class="bi bi-shield-check me-1"></i>Protected addresses:
+                {% for item in device.protected %}<span class="d-block">{{ {'management': 'Management', 'source': 'This application', 'gateway': 'Gateway'}.get(item.kind, item.kind) }}: <code>{{ item.address }}</code></span>{% else %}none determined yet{% endfor %}
+                {% if device.protected and 'gateway' not in device.protected | map(attribute='kind') %}<span class="d-block">Gateway: not determined</span>{% endif %}
+            </div>
             {% endif %}
 
             <!-- Inline result area for test/sync feedback -->
@@ -518,7 +562,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">ACL Name</label>
-                            <input type="text" class="form-control" id="wiz-cisco_ios-group-name" value="SOC_BLOCKLIST" placeholder="SOC_BLOCKLIST">
+                            <input type="text" class="form-control" id="wiz-cisco_ios-group-name" placeholder="{{ default_object_name }}">
                         </div>
                     </div>
 
@@ -546,7 +590,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Object Group Name</label>
-                            <input type="text" class="form-control" id="wiz-cisco_asa-group-name" value="SOC_BLOCKLIST" placeholder="SOC_BLOCKLIST">
+                            <input type="text" class="form-control" id="wiz-cisco_asa-group-name" placeholder="{{ default_object_name }}">
                         </div>
                     </div>
 
@@ -589,7 +633,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Address Group Name</label>
-                            <input type="text" class="form-control" id="wiz-fortinet-group-name" value="SOC_BLOCKLIST" placeholder="SOC_BLOCKLIST">
+                            <input type="text" class="form-control" id="wiz-fortinet-group-name" placeholder="{{ default_object_name }}">
                         </div>
                     </div>
 
@@ -632,7 +676,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Address Group Name</label>
-                            <input type="text" class="form-control" id="wiz-palo_alto-group-name" value="SOC_BLOCKLIST" placeholder="SOC_BLOCKLIST">
+                            <input type="text" class="form-control" id="wiz-palo_alto-group-name" placeholder="{{ default_object_name }}">
                         </div>
                     </div>
 
@@ -654,7 +698,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Network List Name</label>
-                            <input type="text" class="form-control" id="wiz-unifi-group-name" value="SOC_BLOCKLIST" placeholder="SOC_BLOCKLIST">
+                            <input type="text" class="form-control" id="wiz-unifi-group-name" placeholder="{{ default_object_name }}">
                         </div>
                     </div>
 
@@ -676,7 +720,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Address Group Name</label>
-                            <input type="text" class="form-control" id="wiz-juniper_srx-group-name" value="SOC_BLOCKLIST" placeholder="SOC_BLOCKLIST">
+                            <input type="text" class="form-control" id="wiz-juniper_srx-group-name" placeholder="{{ default_object_name }}">
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Block Method</label>
@@ -705,7 +749,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Address Group Name</label>
-                            <input type="text" class="form-control" id="wiz-juniper_mx-group-name" value="SOC_BLOCKLIST" placeholder="SOC_BLOCKLIST">
+                            <input type="text" class="form-control" id="wiz-juniper_mx-group-name" placeholder="{{ default_object_name }}">
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Block Method</label>
@@ -738,7 +782,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Object Group Name</label>
-                            <input type="text" class="form-control" id="wiz-checkpoint-group-name" value="SOC_BLOCKLIST" placeholder="SOC_BLOCKLIST">
+                            <input type="text" class="form-control" id="wiz-checkpoint-group-name" placeholder="{{ default_object_name }}">
                         </div>
                     </div>
 
@@ -760,8 +804,8 @@
                                 <input type="text" class="form-control" id="wiz-aws_waf-region" placeholder="us-east-1">
                             </div>
                             <div class="col-md-6 mb-3">
-                                <label class="form-label small fw-semibold">IP Set Name <span class="text-danger">*</span></label>
-                                <input type="text" class="form-control" id="wiz-aws_waf-ip-set-name" placeholder="soc-blocklist">
+                                <label class="form-label small fw-semibold">IP Set Name</label>
+                                <input type="text" class="form-control" id="wiz-aws_waf-ip-set-name" placeholder="{{ default_object_name }}">
                             </div>
                         </div>
                         <div class="mb-3">
@@ -774,11 +818,11 @@
                         <div class="row g-3">
                             <div class="col-md-6 mb-3">
                                 <label class="form-label small fw-semibold">IPv4 IP Set Name</label>
-                                <input type="text" class="form-control" id="wiz-aws_waf-ipv4-ip-set-name" placeholder="SOC_BLOCKLIST-ipv4">
+                                <input type="text" class="form-control" id="wiz-aws_waf-ipv4-ip-set-name" placeholder="{{ default_object_name }}-ipv4">
                             </div>
                             <div class="col-md-6 mb-3">
                                 <label class="form-label small fw-semibold">IPv6 IP Set Name</label>
-                                <input type="text" class="form-control" id="wiz-aws_waf-ipv6-ip-set-name" placeholder="SOC_BLOCKLIST-ipv6">
+                                <input type="text" class="form-control" id="wiz-aws_waf-ipv6-ip-set-name" placeholder="{{ default_object_name }}-ipv6">
                             </div>
                         </div>
                     </div>
@@ -947,6 +991,11 @@
                         <input type="password" class="form-control" name="web_password" placeholder="Leave blank to keep current">
                     </div>
                     <div class="mb-3">
+                        <label class="form-label small fw-semibold">Alias Name</label>
+                        <input type="text" class="form-control" name="group_name" value="{{ device.group_name or 'SOC_BLOCKLIST' }}" maxlength="31">
+                        <div class="form-text">The firewall alias used by the floating rule method. Changing it moves the floating rules to the new alias.</div>
+                    </div>
+                    <div class="mb-3">
                         <label class="form-label small fw-semibold">Block Method</label>
                         <select class="form-select block-method-select" name="block_method" data-device-id="{{ device.id }}" data-current-method="{{ device.block_method or 'null_route' }}">
                             <option value="null_route" {% if device.block_method == 'null_route' %}selected{% endif %}>Null Route</option>
@@ -958,12 +1007,13 @@
                                 Changing block method will set up new rules on the firewall.
                             </div>
                             <div class="form-check">
-                                <input class="form-check-input cleanup-old-check" type="checkbox" id="cleanup-old-{{ device.id }}" data-device-id="{{ device.id }}" checked>
+                                <input class="form-check-input cleanup-old-check" type="checkbox" name="cleanup_old" value="1" id="cleanup-old-{{ device.id }}" checked>
                                 <label class="form-check-label small" for="cleanup-old-{{ device.id }}" id="cleanup-label-{{ device.id }}">
                                     Remove old rules from pfSense
                                 </label>
                             </div>
                         </div>
+                        <div class="switch-result small mt-2" role="status"></div>
                     </div>
                     {% elif device.device_type in ('cisco_ios', 'cisco_asa') %}
                     <div class="mb-3">
@@ -1069,7 +1119,6 @@
                         <input type="text" class="form-control" name="group_name" value="{{ device.group_name or 'SOC_BLOCKLIST' }}">
                     </div>
                     {% elif device.device_type == 'aws_waf' %}
-                    <input type="hidden" name="cloud_credentials" class="cloud-creds-hidden" data-cloud-type="aws_waf">
                     <div class="row g-3">
                         <div class="col-md-6 mb-3">
                             <label class="form-label small fw-semibold">Access Key</label>
@@ -1101,7 +1150,6 @@
                         </div>
                     </div>
                     {% elif device.device_type == 'azure_nsg' %}
-                    <input type="hidden" name="cloud_credentials" class="cloud-creds-hidden" data-cloud-type="azure_nsg">
                     <div class="row g-3">
                         <div class="col-md-6 mb-3">
                             <label class="form-label small fw-semibold">Tenant ID</label>
@@ -1131,7 +1179,6 @@
                         <input type="text" class="form-control" name="cloud_resource_id" value="{{ device.cloud_resource_id or '' }}">
                     </div>
                     {% elif device.device_type == 'gcp_firewall' %}
-                    <input type="hidden" name="cloud_credentials" class="cloud-creds-hidden" data-cloud-type="gcp_firewall">
                     <div class="mb-3">
                         <label class="form-label small fw-semibold">Service Account JSON</label>
                         <textarea class="form-control" name="edit_gcp_service_account_json" rows="6"
@@ -1149,7 +1196,6 @@
                         </div>
                     </div>
                     {% elif device.device_type == 'oci_nsg' %}
-                    <input type="hidden" name="cloud_credentials" class="cloud-creds-hidden" data-cloud-type="oci_nsg">
                     <div class="row g-3">
                         <div class="col-md-6 mb-3">
                             <label class="form-label small fw-semibold">Tenancy OCID</label>
@@ -1370,52 +1416,51 @@
             var hostname = document.getElementById('wiz-hostname').value.trim();
             var isCloudType = ['aws_waf', 'azure_nsg', 'gcp_firewall', 'oci_nsg'].indexOf(wizDeviceType) !== -1;
             if (!friendlyName || (!isCloudType && !hostname)) {
-                alert(isCloudType ? 'Friendly Name is required.' : 'Friendly Name and Hostname are required.');
+                ui.toast(isCloudType ? 'Friendly Name is required.' : 'Friendly Name and Hostname are required.', {type: 'error'});
                 return;
             }
             if (wizDeviceType === 'pfsense') {
                 if (!document.getElementById('wiz-pf-username').value.trim() || !document.getElementById('wiz-pf-password').value.trim()) {
-                    alert('Username and Password are required for pfSense.');
+                    ui.toast('Username and Password are required for pfSense.', {type: 'error'});
                     return;
                 }
             } else if (wizDeviceType === 'linux') {
                 if (!document.getElementById('wiz-linux-username').value.trim()) {
-                    alert('SSH Username is required for Linux.');
+                    ui.toast('SSH Username is required for Linux.', {type: 'error'});
                     return;
                 }
             } else if (wizDeviceType === 'cisco_ios' || wizDeviceType === 'cisco_asa') {
                 if (!document.getElementById('wiz-' + wizDeviceType + '-username').value.trim() ||
                     !document.getElementById('wiz-' + wizDeviceType + '-password').value.trim() ||
                     !document.getElementById('wiz-' + wizDeviceType + '-enable-password').value.trim()) {
-                    alert('SSH Username, SSH Password, and Enable Password are required.');
+                    ui.toast('SSH Username, SSH Password, and Enable Password are required.', {type: 'error'});
                     return;
                 }
             } else if (wizDeviceType === 'fortinet' || wizDeviceType === 'palo_alto') {
                 var protocol = document.getElementById('wiz-' + wizDeviceType + '-protocol').value;
                 if (protocol === 'https') {
                     if (!document.getElementById('wiz-' + wizDeviceType + '-api-key').value.trim()) {
-                        alert('API Key is required for HTTPS connection.');
+                        ui.toast('API Key is required for HTTPS connection.', {type: 'error'});
                         return;
                     }
                 } else {
                     if (!document.getElementById('wiz-' + wizDeviceType + '-username').value.trim() ||
                         !document.getElementById('wiz-' + wizDeviceType + '-password').value.trim()) {
-                        alert('SSH Username and SSH Password are required.');
+                        ui.toast('SSH Username and SSH Password are required.', {type: 'error'});
                         return;
                     }
                 }
             } else if (wizDeviceType === 'unifi') {
                 if (!document.getElementById('wiz-unifi-username').value.trim() ||
                     !document.getElementById('wiz-unifi-password').value.trim()) {
-                    alert('API Username and API Password are required.');
+                    ui.toast('API Username and API Password are required.', {type: 'error'});
                     return;
                 }
             } else if (wizDeviceType === 'aws_waf') {
                 if (!document.getElementById('wiz-aws_waf-access-key').value.trim() ||
                     !document.getElementById('wiz-aws_waf-secret-key').value.trim() ||
-                    !document.getElementById('wiz-aws_waf-region').value.trim() ||
-                    !document.getElementById('wiz-aws_waf-ip-set-name').value.trim()) {
-                    alert('Access Key, Secret Access Key, Region, and IP Set Name are required.');
+                    !document.getElementById('wiz-aws_waf-region').value.trim()) {
+                    ui.toast('Access Key, Secret Access Key, and Region are required.', {type: 'error'});
                     return;
                 }
             } else if (wizDeviceType === 'azure_nsg') {
@@ -1425,14 +1470,14 @@
                     !document.getElementById('wiz-azure_nsg-subscription-id').value.trim() ||
                     !document.getElementById('wiz-azure_nsg-resource-group').value.trim() ||
                     !document.getElementById('wiz-azure_nsg-nsg-name').value.trim()) {
-                    alert('All Azure NSG fields are required.');
+                    ui.toast('All Azure NSG fields are required.', {type: 'error'});
                     return;
                 }
             } else if (wizDeviceType === 'gcp_firewall') {
                 if (!document.getElementById('wiz-gcp_firewall-service-account-json').value.trim() ||
                     !document.getElementById('wiz-gcp_firewall-project-id').value.trim() ||
                     !document.getElementById('wiz-gcp_firewall-network-name').value.trim()) {
-                    alert('Service Account JSON, Project ID, and VPC Network Name are required.');
+                    ui.toast('Service Account JSON, Project ID, and VPC Network Name are required.', {type: 'error'});
                     return;
                 }
             } else if (wizDeviceType === 'oci_nsg') {
@@ -1442,19 +1487,19 @@
                     !document.getElementById('wiz-oci_nsg-fingerprint').value.trim() ||
                     !document.getElementById('wiz-oci_nsg-region').value.trim() ||
                     !document.getElementById('wiz-oci_nsg-nsg-ocid').value.trim()) {
-                    alert('All OCI NSG fields are required.');
+                    ui.toast('All OCI NSG fields are required.', {type: 'error'});
                     return;
                 }
             } else if (wizDeviceType === 'juniper_srx' || wizDeviceType === 'juniper_mx') {
                 if (!document.getElementById('wiz-' + wizDeviceType + '-username').value.trim() ||
                     !document.getElementById('wiz-' + wizDeviceType + '-password').value.trim()) {
-                    alert('SSH Username and SSH Password are required.');
+                    ui.toast('SSH Username and SSH Password are required.', {type: 'error'});
                     return;
                 }
             } else if (wizDeviceType === 'checkpoint') {
                 if (!document.getElementById('wiz-checkpoint-username').value.trim() ||
                     !document.getElementById('wiz-checkpoint-password').value.trim()) {
-                    alert('Username and Password are required.');
+                    ui.toast('Username and Password are required.', {type: 'error'});
                     return;
                 }
             }
@@ -1499,7 +1544,7 @@
             payload.ssh_username = document.getElementById('wiz-' + wizDeviceType + '-username').value.trim();
             payload.ssh_password = document.getElementById('wiz-' + wizDeviceType + '-password').value.trim();
             payload.enable_password = document.getElementById('wiz-' + wizDeviceType + '-enable-password').value.trim();
-            payload.group_name = document.getElementById('wiz-' + wizDeviceType + '-group-name').value.trim() || 'SOC_BLOCKLIST';
+            payload.group_name = document.getElementById('wiz-' + wizDeviceType + '-group-name').value.trim();
         } else if (wizDeviceType === 'fortinet' || wizDeviceType === 'palo_alto') {
             var protocol = document.getElementById('wiz-' + wizDeviceType + '-protocol').value;
             payload.connection_protocol = protocol;
@@ -1511,24 +1556,24 @@
                 payload.ssh_username = document.getElementById('wiz-' + wizDeviceType + '-username').value.trim();
                 payload.ssh_password = document.getElementById('wiz-' + wizDeviceType + '-password').value.trim();
             }
-            payload.group_name = document.getElementById('wiz-' + wizDeviceType + '-group-name').value.trim() || 'SOC_BLOCKLIST';
+            payload.group_name = document.getElementById('wiz-' + wizDeviceType + '-group-name').value.trim();
         } else if (wizDeviceType === 'unifi') {
             payload.api_port = parseInt(document.getElementById('wiz-unifi-port').value) || 443;
             payload.ssh_username = document.getElementById('wiz-unifi-username').value.trim();
             payload.ssh_password = document.getElementById('wiz-unifi-password').value.trim();
-            payload.group_name = document.getElementById('wiz-unifi-group-name').value.trim() || 'SOC_BLOCKLIST';
+            payload.group_name = document.getElementById('wiz-unifi-group-name').value.trim();
         } else if (wizDeviceType === 'juniper_srx' || wizDeviceType === 'juniper_mx') {
             payload.ssh_port = parseInt(document.getElementById('wiz-' + wizDeviceType + '-port').value) || 22;
             payload.ssh_username = document.getElementById('wiz-' + wizDeviceType + '-username').value.trim();
             payload.ssh_password = document.getElementById('wiz-' + wizDeviceType + '-password').value.trim();
-            payload.group_name = document.getElementById('wiz-' + wizDeviceType + '-group-name').value.trim() || 'SOC_BLOCKLIST';
+            payload.group_name = document.getElementById('wiz-' + wizDeviceType + '-group-name').value.trim();
             payload.block_method = document.getElementById('wiz-' + wizDeviceType + '-block-method').value;
         } else if (wizDeviceType === 'checkpoint') {
             payload.api_port = parseInt(document.getElementById('wiz-checkpoint-port').value) || 443;
             payload.ssh_username = document.getElementById('wiz-checkpoint-username').value.trim();
             payload.ssh_password = document.getElementById('wiz-checkpoint-password').value.trim();
             payload.domain = document.getElementById('wiz-checkpoint-domain').value.trim();
-            payload.group_name = document.getElementById('wiz-checkpoint-group-name').value.trim() || 'SOC_BLOCKLIST';
+            payload.group_name = document.getElementById('wiz-checkpoint-group-name').value.trim();
         } else if (wizDeviceType === 'aws_waf') {
             payload.access_key = document.getElementById('wiz-aws_waf-access-key').value.trim();
             payload.secret_key = document.getElementById('wiz-aws_waf-secret-key').value.trim();
@@ -1720,6 +1765,10 @@
             document.querySelectorAll('.wizard-type-card').forEach(function(c) {
                 c.style.borderColor = 'transparent';
             });
+            ['wiz-ssh-legacy', 'wiz-create-floating', 'wiz-sync-blocklist'].forEach(function(id) {
+                var box = document.getElementById(id);
+                box.checked = box.defaultChecked;
+            });
             // Clear form fields
             document.getElementById('wiz-friendly-name').value = '';
             document.getElementById('wiz-hostname').value = '';
@@ -1742,7 +1791,7 @@
                 var enableEl = document.getElementById('wiz-' + dt + '-enable-password');
                 if (enableEl) enableEl.value = '';
                 var groupEl = document.getElementById('wiz-' + dt + '-group-name');
-                if (groupEl) groupEl.value = 'SOC_BLOCKLIST';
+                if (groupEl) groupEl.value = '';
             });
             // Clear cloud provider fields
             var cloudFieldIds = [
@@ -1771,7 +1820,7 @@
             var cpFields = ['wiz-checkpoint-port', 'wiz-checkpoint-username', 'wiz-checkpoint-password', 'wiz-checkpoint-domain', 'wiz-checkpoint-group-name'];
             cpFields.forEach(function(id) {
                 var el = document.getElementById(id);
-                if (el) el.value = id === 'wiz-checkpoint-port' ? '443' : (id === 'wiz-checkpoint-group-name' ? 'SOC_BLOCKLIST' : '');
+                if (el) el.value = id === 'wiz-checkpoint-port' ? '443' : '';
             });
             // Clear Fortinet/Palo Alto HTTPS fields
             ['fortinet', 'palo_alto'].forEach(function(dt) {
@@ -1813,6 +1862,53 @@
             if (warningDiv) {
                 warningDiv.style.display = (this.value !== currentMethod) ? '' : 'none';
             }
+        });
+
+        // A changed method is applied by the switch endpoint, after the other
+        // fields are saved so that it connects with them.
+        sel.form.addEventListener('submit', function(e) {
+            if (sel.value === sel.getAttribute('data-current-method')) return;
+            e.preventDefault();
+            var form = this;
+            var deviceId = sel.getAttribute('data-device-id');
+            var cleanupOld = form.querySelector('.cleanup-old-check').checked;
+            var button = form.querySelector('.save-device-btn');
+            var result = form.querySelector('.switch-result');
+            var saved = [];
+            function show(lines, ok) {
+                result.className = 'switch-result small mt-2 ' + (ok ? 'text-success' : 'text-danger');
+                result.innerHTML = lines.map(esc).join('<br>');
+            }
+            button.disabled = true;
+            show(['Saving and switching block method...'], true);
+            fetch(form.action, {method: 'POST', headers: {'X-Requested-With': 'fetch'}, body: new FormData(form)})
+            .then(function(resp) { return resp.json(); })
+            .then(function(data) {
+                saved = [data.message];
+                if (!data.success) {
+                    show(saved, false);
+                    button.disabled = false;
+                    return;
+                }
+                return fetch("{{ url_for('settings.switch_block_method', device_id=0) }}".replace('/0', '/' + deviceId), {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({new_method: sel.value, cleanup_old: cleanupOld})
+                })
+                .then(function(resp) { return resp.json(); })
+                .then(function(switched) {
+                    var steps = (switched.steps || []).map(function(s) { return s.message; });
+                    show(saved.concat(steps, [switched.message]), switched.success);
+                    // Reload, to show the stored method, once the result has been read
+                    form.closest('.modal').addEventListener('hidden.bs.modal', function() {
+                        window.location.reload();
+                    });
+                });
+            })
+            .catch(function() {
+                show(saved.concat(['The request failed. Reload the page to see the current block method.']), false);
+                button.disabled = false;
+            });
         });
     });
 
@@ -1903,16 +1999,22 @@
     var refreshAllBtn = document.getElementById('refreshAllBtn');
     if (refreshAllBtn) {
         refreshAllBtn.addEventListener('click', function() {
-            var deviceCards = document.querySelectorAll('.device-card[data-device-id]');
-            if (deviceCards.length === 0) return;
+            var deviceIds = {% if pager %}{{ pager.all_ids | tojson }}{% else %}Array.prototype.map.call(
+                document.querySelectorAll('.device-card[data-device-id]'),
+                function(card) { return card.getAttribute('data-device-id'); }){% endif %};
+            if (deviceIds.length === 0) return;
+            var summary = document.getElementById('refreshSummary');
+            var done = 0, failures = 0;
 
             refreshAllBtn.disabled = true;
             refreshAllBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Refreshing...';
 
-            var promises = [];
-            deviceCards.forEach(function(card) {
-                var deviceId = card.getAttribute('data-device-id');
-                var resultArea = document.getElementById('deviceResult-' + deviceId);
+            function refreshOne(deviceId) {
+                // A device on another page is refreshed into detached elements
+                var card = document.querySelector('.device-card[data-device-id="' + deviceId + '"]')
+                    || document.createElement('div');
+                var resultArea = document.getElementById('deviceResult-' + deviceId)
+                    || document.createElement('div');
                 var testBtn = card.querySelector('.device-test-btn');
                 var syncBtn = card.querySelector('.device-sync-btn');
 
@@ -1971,10 +2073,22 @@
                 .finally(function() {
                     if (testBtn) testBtn.disabled = false;
                     if (syncBtn) syncBtn.disabled = false;
+                    done += 1;
+                    if (resultArea.querySelector('.text-danger')) failures += 1;
+                    if (summary) {
+                        summary.textContent = 'Refreshed ' + done + ' of ' + deviceIds.length +
+                            ' device(s), ' + failures + ' with errors.';
+                    }
                 });
-
-                promises.push(p);
-            });
+                return p;
+            }
+            // A few devices at a time, so that a large fleet does not flood the browser
+            var queue = deviceIds.slice();
+            function next() {
+                return queue.length ? refreshOne(queue.shift()).then(next) : Promise.resolve();
+            }
+            var promises = [];
+            for (var i = 0; i < 6; i++) promises.push(next());
 
             // When all devices are done, re-enable the Refresh All button
             Promise.all(promises).finally(function() {
@@ -2031,6 +2145,59 @@
         document.getElementById('wiz-palo_alto-ssh-fields').style.display = protocol === 'ssh' ? '' : 'none';
     };
 
+})();
+</script>
+<script>
+// Device status list, one request in flight at a time
+(function() {
+    var holder = document.getElementById('deviceStatusList');
+    if (!holder) return;
+    var SYNC_LABELS = {offline: 'Waiting: offline', running: 'Running', failed: 'Failed'};
+    function utc(value) { return value ? value + ' UTC' : '\u2014'; }
+    var list = ui.list(holder, {
+        url: '/api/devices/status',
+        pageSize: 25,
+        sort: 'name',
+        search: 'Search devices',
+        empty: 'No devices found.',
+        filters: [{name: 'state', label: 'State', options: [
+            {value: 'online', label: 'Online'},
+            {value: 'offline', label: 'Offline'},
+            {value: 'unknown', label: 'Unknown'}
+        ]}],
+        columns: [
+            {label: 'Device', key: 'name', sort: 'name', className: 'text-break'},
+            {label: 'State', key: 'state', sort: 'state'},
+            {label: 'Offline since', className: 'small text-nowrap',
+             render: function(d) { return utc(d.offline_since); }},
+            {label: 'Next check', className: 'small text-nowrap',
+             render: function(d) { return utc(d.next_check_at); }},
+            {label: 'Pending IPs', key: 'pending_count'},
+            {label: 'Initial sync', className: 'small', render: function(d) {
+                if (!d.sync) return 'Complete';
+                return SYNC_LABELS[d.sync.state] + ': ' + d.sync.applied + ' applied, ' +
+                    d.sync.remaining + ' remaining, ' + d.sync.failed + ' failed';
+            }}
+        ],
+        onData: function(data) {
+            var total = 0;
+            Object.keys(data.states).forEach(function(state) {
+                total += data.states[state];
+                document.getElementById('state-' + state).textContent = data.states[state];
+            });
+            document.getElementById('totalCount').textContent = total;
+            document.getElementById('onlineCount').textContent = data.states.online;
+            document.getElementById('offlineCount').textContent = data.states.offline;
+        }
+    });
+    document.querySelectorAll('.device-state-count').forEach(function(button) {
+        button.addEventListener('click', function() {
+            var select = holder.querySelector('select[aria-label="State"]');
+            select.value = button.getAttribute('data-state');
+            select.dispatchEvent(new Event('change'));
+        });
+    });
+    ui.poll('device-status', list.refresh, 10000);
 })();
 </script>
 {% endblock %}

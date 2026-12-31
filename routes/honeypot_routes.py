@@ -20,6 +20,7 @@ from clients.net_security import global_settings
 from config import Config
 from scripts.build_offline_bundle import default_output
 from routes.api_routes import api_key_required
+from routes.blocklist_routes import flash_result, request_summary
 from services.alert_forwarder import AlertForwarder
 from services.blocklist_service import BlocklistService
 from services.honeypot_manager import HoneypotManager
@@ -356,19 +357,8 @@ def _render_honeypot_page(**extra_context):
         logger.error("Error fetching honeypot instances: %s", e)
         instances = []
 
-    try:
-        page = request.args.get("page", 1, type=int)
-        search = request.args.get("search", "", type=str).strip() or None
-        alerts_data = manager.get_alerts(page=page, search=search)
-    except Exception as e:
-        logger.error("Error fetching honeypot alerts: %s", e)
-        alerts_data = {"alerts": [], "total": 0, "page": 1, "pages": 1}
-
-    try:
-        blocked_ips = manager.get_blocked_ips()
-    except Exception as e:
-        logger.error("Error fetching honeypot blocked IPs: %s", e)
-        blocked_ips = []
+    # The alert and blocked-IP lists load their pages from the dashboard routes
+    search = request.args.get("search", "", type=str).strip()
 
     try:
         stats = manager.get_stats()
@@ -393,15 +383,10 @@ def _render_honeypot_page(**extra_context):
         server_default=central or request.host_url.rstrip("/"),
         server_from_setting=bool(central),
         instances=instances,
-        alerts=alerts_data["alerts"],
-        alerts_total=alerts_data["total"],
-        alerts_page=alerts_data["page"],
-        alerts_pages=alerts_data["pages"],
-        blocked_ips=blocked_ips,
         stats=stats,
         settings=settings,
         offline_bundle_info=bundle_info,
-        search=search or "",
+        search=search,
     )
     ctx.update(extra_context)
     return render_template("honeypot.html", **ctx)
@@ -605,10 +590,15 @@ def unblock_ip(ip_address):
     manager = _get_honeypot_manager()
     ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
     try:
-        manager.unblock_ip(ip_address)
+        operation_id = manager.unblock_ip(ip_address)
+        message = f"IP {ip_address} has been unblocked."
         if ajax:
-            return jsonify({"success": True})
-        flash(f"IP {ip_address} has been unblocked.")
+            summary = operation_id and request_summary(operation_id, message, False)
+            return jsonify({"success": True, **({"summary": summary} if summary else {})})
+        if operation_id:
+            flash_result(message, operation_id, False)
+        else:
+            flash(message)
     except ValueError as e:
         if ajax:
             return jsonify({"success": False, "message": str(e)}), 400
