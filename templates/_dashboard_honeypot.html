@@ -7,7 +7,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function() {
     var box = document.getElementById('hpb-list');
 
@@ -61,7 +61,8 @@
                 var skips = ui.skipText(r.protected_skips);
                 if (skips) cell.append(node('small', 'text-body-secondary', skips));
                 return cell;
-            }},
+            }}
+            {% if can('honeypot.unblock_ip') %},
             {label: '', render: function(r) {
                 var button = node('button', 'btn btn-sm btn-outline-warning');
                 button.type = 'button';
@@ -70,10 +71,12 @@
                 button.append(node('i', 'bi bi-unlock me-1'), 'Unblock');
                 return button;
             }}
+            {% endif %}
         ],
         onData: function(data) { document.getElementById('hpbCount').textContent = data.blocked_total; }
     });
 
+    {% if can('honeypot.unblock_ip') %}
     box.addEventListener('click', function(e) {
         var btn = e.target.closest('[data-unblock]');
         if (!btn) return;
@@ -88,6 +91,7 @@
                 });
         });
     });
+    {% endif %}
     var load = ui.poll('honeypot-blocked', list.refresh, 5000);
 })();
 </script>

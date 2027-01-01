@@ -40,7 +40,7 @@ def set_stored(name, value):
 
 
 def test_page_shows_every_setting_with_its_explanation_and_range(web):
-    page = html.unescape(web.get("/settings").get_data(as_text=True))
+    page = html.unescape(web.get("/settings/engine").get_data(as_text=True))
     for name, s in SETTINGS.items():
         assert page.count(f'name="{name}"') == 1
         assert s.explanation in page
@@ -50,7 +50,7 @@ def test_page_shows_every_setting_with_its_explanation_and_range(web):
 def test_out_of_range_stored_values_are_displayed_clamped(web):
     set_stored("retry_backoff_base", 1)
     assert web.get("/settings/engine-config").get_json()["config"]["retry_backoff_base"] == 5
-    assert 'value="5" min="5" max="3600"' in web.get("/settings").get_data(as_text=True)
+    assert 'value="5" min="5" max="3600"' in web.get("/settings/engine").get_data(as_text=True)
 
 
 def test_form_saves_every_setting(web):

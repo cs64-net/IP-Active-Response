@@ -1,0 +1,103 @@
+{% extends "settings/_layout.html" %}
+{% block extra_head %}
+{{ super() }}
+<style nonce="{{ csp_nonce() }}">
+    .api-docs pre {
+        background: rgba(255,255,255,0.03);
+        border-radius: .5rem;
+        padding: .75rem;
+        font-size: .8rem;
+        max-height: 24rem;
+        overflow: auto;
+    }
+    .api-docs .endpoint-path { word-break: break-all; }
+</style>
+{% endblock %}
+{% block section %}
+{% include "settings/_api_tabs.html" %}
+<div class="api-docs">
+<div class="card settings-card mb-4">
+    <div class="card-header"><h5 class="mb-0"><i class="bi bi-book me-2"></i>Using the API</h5></div>
+    <div class="card-body small">
+        <p>Base address: <code>{{ base_url }}</code>. Requests and responses are JSON. Every response of an
+           endpoint below has a <code>success</code> field, except the honeypot configuration and bundle downloads.
+           A refused request has <code>success: false</code> and a <code>message</code>.</p>
+        <h6 class="fw-semibold">Authentication</h6>
+        <p>Send an API key in the <code>X-API-Key</code> header. An Admin creates and revokes keys on the
+           <a href="{{ url_for('settings.section', section='api') }}">API keys</a> page; a key is shown only once.
+           The honeypot endpoints marked <em>Honeypot token</em> take the token of a registered honeypot in the
+           <code>X-Honeypot-Token</code> header instead. Replace <code>{{ key_placeholder }}</code> and
+           <code>{{ token_placeholder }}</code> in the examples.</p>
+        <h6 class="fw-semibold">API permissions</h6>
+        <p>Each key holds one or more permissions, chosen when it is created. To change them, revoke the key and
+           create another.</p>
+        <ul>
+            {% for value, name in permissions.items() %}
+            <li><code>{{ name }}</code>:
+                {% for item in endpoints if item.spec.permission == name %}<code>{{ item.spec.method }} {{ item.spec.path }}</code>{{ ', ' if not loop.last }}{% endfor %}</li>
+            {% endfor %}
+        </ul>
+        <h6 class="fw-semibold">Lifetime</h6>
+        <p class="mb-0">API keys and honeypot tokens last a whole number of days from {{ lifetime.MIN_DAYS }} to
+           {{ lifetime.MAX_DAYS }}, {{ lifetime.DEFAULT_DAYS }} unless you choose otherwise. After that, requests
+           get HTTP 401. Replace an expired key with a new one. A Privileged SOC Operator or higher can
+           extend a honeypot token, which keeps its value, or regenerate it on the Honey Pot page. Both are marked when 7 days or less remain.</p>
+    </div>
+</div>
+<div class="card settings-card mb-4">
+    <div class="card-header"><h5 class="mb-0">Endpoints</h5></div>
+    <div class="list-group list-group-flush">
+        {% for item in endpoints %}
+        <a class="list-group-item list-group-item-action small endpoint-path" href="#{{ item.spec.endpoint | replace('.', '-') }}"><code>{{ item.spec.method }} {{ item.spec.path }}</code></a>
+        {% endfor %}
+    </div>
+</div>
+{% for item in endpoints %}
+{% set e = item.spec %}
+<section class="card settings-card mb-4" id="{{ e.endpoint | replace('.', '-') }}" data-endpoint="{{ e.endpoint }}">
+    <div class="card-header">
+        <h5 class="mb-1 endpoint-path"><span class="badge bg-secondary me-2">{{ e.method }}</span><code>{{ e.path }}</code></h5>
+        <div class="small">
+            {% if e.permission %}Required permission: <code>{{ e.permission }}</code>
+            {% else %}Authentication: <em>Honeypot token</em>{% endif %}
+        </div>
+    </div>
+    <div class="card-body small">
+        <p>{{ e.summary }}</p>
+        <h6 class="fw-semibold">Request fields</h6>
+        {% if e.fields %}
+        <div class="table-responsive">
+            <table class="table table-sm">
+                <thead><tr><th>Field</th><th>In</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
+                <tbody>
+                    {% for f in e.fields %}
+                    <tr><td><code>{{ f.name }}</code></td><td>{{ f.where }}</td><td>{{ f.type }}</td><td>{{ 'Yes' if f.required else 'No' }}</td><td>{{ f.text }}</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p>None.</p>
+        {% endif %}
+        <h6 class="fw-semibold">Example request: curl</h6>
+        <pre><code>{{ item.curl }}</code></pre>
+        <h6 class="fw-semibold">Example request: PowerShell</h6>
+        <pre><code>{{ item.powershell }}</code></pre>
+        <h6 class="fw-semibold">Example response (HTTP 200)</h6>
+        <pre><code>{{ item.response }}</code></pre>
+        <h6 class="fw-semibold">Error codes</h6>
+        <div class="table-responsive">
+            <table class="table table-sm mb-0">
+                <thead><tr><th>Status</th><th>Meaning</th></tr></thead>
+                <tbody>
+                    {% for status, meaning in e.all_errors %}
+                    <tr><td>{{ status }}</td><td>{{ meaning }}</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</section>
+{% endfor %}
+</div>
+{% endblock %}

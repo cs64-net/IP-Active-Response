@@ -101,6 +101,8 @@ def create_app(config_class=Config):
     db_path = app.config.get("DATABASE_PATH", Config.DATABASE_PATH)
     init_db(db_path)
     init_security(app)
+    # base.html asks on each render, so that a change applies at once
+    app.jinja_env.globals["animations_enabled"] = lambda: settings.animations_enabled(db_path)
 
     # Register blueprints
     from routes.auth_routes import auth_bp
@@ -115,6 +117,7 @@ def create_app(config_class=Config):
     from routes.dns_block_routes import dns_block_bp
     from routes.geo_routes import geo_bp
     from routes.about_routes import about_bp
+    from routes.sso_routes import sso_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(dashboard_bp)
@@ -128,6 +131,7 @@ def create_app(config_class=Config):
     app.register_blueprint(dns_block_bp)
     app.register_blueprint(geo_bp)
     app.register_blueprint(about_bp)
+    app.register_blueprint(sso_bp)
 
     # Global error handler for unhandled exceptions
     @app.errorhandler(500)

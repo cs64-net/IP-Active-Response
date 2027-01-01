@@ -14,12 +14,11 @@ import requests
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from conftest import app_password_hash
+from conftest import sign_in_session
 from database import get_db
 from engine_fakes import FakeFleet, add_device
 from engine_model import temp_db
 from routes import dns_block_routes, feed_routes
-from security import password_fingerprint
 from services import feed_parser
 from services.dns_block_manager import DNSBlockManager
 
@@ -108,8 +107,8 @@ def snapshot(db):
 def web(app):
     client = app.test_client()
     with client.session_transaction() as session:
-        session["user"], session["_csrf"] = "analyst", "token"
-        session["pwf"] = password_fingerprint(app_password_hash())
+        sign_in_session(session)
+        session["_csrf"] = "token"
     client.environ_base["HTTP_X_CSRF_TOKEN"] = "token"
     return client
 

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-bs-theme="dark">
+<html lang="en" data-bs-theme="dark" data-animations="{{ 'on' if animations_enabled() else 'off' }}">
 <head>
     {% include '_security.html' %}
     <meta charset="UTF-8">
@@ -11,7 +11,7 @@
     <link href="{{ url_for('static', filename='vendor/bootstrap-icons-1.11.3/bootstrap-icons.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='app.css') }}" rel="stylesheet">
     <script src="{{ url_for('static', filename='app.js') }}"></script>
-    <style>
+    <style nonce="{{ csp_nonce() }}">
         :root[data-bs-theme="dark"] {
             --bs-body-bg: #0f1117;
             --bs-card-bg: #181b23;
@@ -161,36 +161,46 @@
                             <i class="bi bi-journal-text me-1"></i>Log
                         </a>
                     </li>
+                    {% if can('feeds.index') %}
                     <li class="nav-item">
                         <a class="nav-link{% if request.endpoint and request.endpoint.startswith('feeds.') %} active{% endif %}" href="{{ url_for('feeds.index') }}">
                             <i class="bi bi-rss me-1"></i>External Blocklists
                         </a>
                     </li>
+                    {% endif %}
+                    {% if can('honeypot.index') %}
                     <li class="nav-item">
                         <a class="nav-link{% if request.endpoint and request.endpoint.startswith('honeypot.') %} active{% endif %}" href="{{ url_for('honeypot.index') }}">
                             <i class="bi bi-bug me-1"></i>Honey Pot
                         </a>
                     </li>
+                    {% endif %}
                     <li class="nav-item">
                         <a class="nav-link{% if request.endpoint and (request.endpoint.startswith('dns_blocks.') or request.endpoint.startswith('geo_blocks.')) %} active{% endif %}" href="{{ url_for('dns_blocks.index') }}">
-                            <i class="bi bi-globe2 me-1"></i>DNS / Geo Blocks
+                            <i class="bi bi-globe2 me-1"></i>{{ 'DNS / Geo Blocks' if can('geo_blocks.enable') else 'DNS Blocks' }}
                         </a>
                     </li>
+                    {% if can('devices.devices_page') %}
                     <li class="nav-item">
                         <a class="nav-link{% if request.endpoint and request.endpoint.startswith('devices.') %} active{% endif %}" href="{{ url_for('devices.devices_page') }}">
                             <i class="bi bi-hdd-network me-1"></i>Devices
                         </a>
                     </li>
+                    {% endif %}
+                    {% if can('settings.index') %}
                     <li class="nav-item">
                         <a class="nav-link{% if request.endpoint and request.endpoint.startswith('settings.') %} active{% endif %}" href="{{ url_for('settings.index') }}">
                             <i class="bi bi-gear me-1"></i>Settings
                         </a>
                     </li>
+                    {% endif %}
+                    {% if can('about.index') %}
                     <li class="nav-item">
                         <a class="nav-link{% if request.endpoint == 'about.index' %} active{% endif %}" href="{{ url_for('about.index') }}">
                             <i class="bi bi-info-circle me-1"></i>About
                         </a>
                     </li>
+                    {% endif %}
                 </ul>
                 <ul class="navbar-nav align-items-center">
                     <li class="nav-item">
@@ -225,7 +235,7 @@
                             <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
                         </div>
                     {% else %}
-                        <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+                        <div class="alert alert-{{ 'danger' if category == 'error' else category }} alert-dismissible fade show" role="alert">
                             {{ message }}
                             <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
                         </div>
@@ -251,7 +261,7 @@
 
     <script src="{{ url_for('static', filename='vendor/bootstrap-5.3.3/bootstrap.bundle.min.js') }}"></script>
 
-    <script>
+    <script nonce="{{ csp_nonce() }}">
     (function() {
         var html = document.documentElement;
         var toggle = document.getElementById('themeToggle');
@@ -277,15 +287,19 @@
     </script>
     {% block extra_scripts %}{% endblock %}
 
-    {% if session.get('must_change_password') %}
+    {% if g.must_change_password %}
     <div class="modal fade" id="forcePasswordModal" tabindex="-1" data-bs-backdrop="static" data-bs-keyboard="false" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content" style="border-radius:1.25rem;border:1px solid rgba(239,68,68,0.2);">
                 <div class="modal-header border-bottom border-opacity-10" style="background:rgba(239,68,68,0.05);">
-                    <h5 class="modal-title fw-semibold"><i class="bi bi-shield-exclamation text-danger me-2"></i>Change Default Password</h5>
+                    <h5 class="modal-title fw-semibold"><i class="bi bi-shield-exclamation text-danger me-2"></i>Change Your Password</h5>
                 </div>
                 <div class="modal-body">
-                    <p class="small text-muted mb-3">You're using the default admin credentials. Please set a new password to secure your instance.</p>
+                    <p class="small text-muted mb-3">You must set a new password before you can use the application.</p>
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold" for="cpCurrentPassword">Current Password</label>
+                        <input type="password" class="form-control" id="cpCurrentPassword" autocomplete="current-password">
+                    </div>
                     <div class="mb-3">
                         <label class="form-label small fw-semibold">New Password</label>
                         <input type="password" class="form-control" id="cpNewPassword" placeholder="Min 10 characters" minlength="10">
@@ -297,13 +311,12 @@
                     <div class="small text-danger" id="cpError" style="display:none;"></div>
                 </div>
                 <div class="modal-footer border-top border-opacity-10">
-                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Skip</button>
                     <button type="button" class="btn btn-danger btn-sm" id="cpSubmit"><i class="bi bi-check-lg me-1"></i>Change Password</button>
                 </div>
             </div>
         </div>
     </div>
-    <script>
+    <script nonce="{{ csp_nonce() }}">
     (function(){
         var m = new bootstrap.Modal(document.getElementById('forcePasswordModal'));
         m.show();
@@ -317,7 +330,7 @@
             fetch('/users/change-password', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({current_password: 'admin', new_password: pw})
+                body: JSON.stringify({current_password: document.getElementById('cpCurrentPassword').value, new_password: pw})
             })
             .then(function(r){ return r.json(); })
             .then(function(d){
@@ -331,7 +344,7 @@
     {% endif %}
 
     {% if session.get('show_welcome') %}
-    <style>
+    <style nonce="{{ csp_nonce() }}">
         @keyframes welcomePulse {
             0%, 100% { box-shadow: 0 0 0 0 rgba(99,102,241,0.4); }
             50% { box-shadow: 0 0 0 12px rgba(99,102,241,0); }
@@ -417,21 +430,27 @@
                             <h6 class="fw-bold small mb-1">Block IPs</h6>
                             <p class="text-muted small mb-0" style="font-size:0.75rem;">Push blocks to every device on your network instantly</p>
                         </div>
+                        {% if can('honeypot.index') %}
                         <div class="col welcome-feature">
                             <div class="welcome-feat-icon bg-warning bg-opacity-10 text-warning"><i class="bi bi-bug"></i></div>
                             <h6 class="fw-bold small mb-1">Honeypots</h6>
                             <p class="text-muted small mb-0" style="font-size:0.75rem;">Deploy OpenCanary traps that auto-block attackers</p>
                         </div>
+                        {% endif %}
+                        {% if can('geo_blocks.enable') %}
                         <div class="col welcome-feature">
                             <div class="welcome-feat-icon bg-primary bg-opacity-10 text-primary"><i class="bi bi-geo-alt"></i></div>
                             <h6 class="fw-bold small mb-1">Geo-Block</h6>
                             <p class="text-muted small mb-0" style="font-size:0.75rem;">Block entire countries with one toggle</p>
                         </div>
+                        {% endif %}
+                        {% if can('feeds.index') %}
                         <div class="col welcome-feature">
                             <div class="welcome-feat-icon bg-success bg-opacity-10 text-success"><i class="bi bi-rss"></i></div>
                             <h6 class="fw-bold small mb-1">Threat Feeds</h6>
                             <p class="text-muted small mb-0" style="font-size:0.75rem;">Subscribe to blocklists that refresh automatically</p>
                         </div>
+                        {% endif %}
                         <div class="col welcome-feature">
                             <div class="welcome-feat-icon bg-info bg-opacity-10 text-info"><i class="bi bi-globe2"></i></div>
                             <h6 class="fw-bold small mb-1">DNS Blocking</h6>
@@ -447,7 +466,7 @@
             </div>
         </div>
     </div>
-    <script>
+    <script nonce="{{ csp_nonce() }}">
     (function(){
         var wm = new bootstrap.Modal(document.getElementById('welcomeModal'));
         wm.show();

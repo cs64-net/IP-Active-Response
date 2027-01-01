@@ -16,8 +16,10 @@ import app as app_module  # noqa: E402
 from app import create_app  # noqa: E402
 from database import get_db  # noqa: E402
 from auth import hash_password  # noqa: E402
+from security import password_fingerprint  # noqa: E402
 from config import Config  # noqa: E402
 from routes import auth_routes  # noqa: E402
+from services import access_audit, guess_limits  # noqa: E402
 
 PASSWORD = "correct-horse-battery"
 
@@ -35,6 +37,14 @@ def resolve_fake_hosts(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
 
 
+@pytest.fixture(autouse=True)
+def reset_guess_limits():
+    """Every test starts with no blocked account or source."""
+    guess_limits.sign_in.clear()
+    guess_limits.credentials.clear()
+    access_audit.clear()
+
+
 @pytest.fixture(scope="session")
 def app():
     # Jobs are registered but never run: a session-long scheduler thread would
@@ -46,8 +56,8 @@ def app():
         monkeypatch.setattr(Config, "DATABASE_PATH", os.environ["DATABASE_PATH"])
         application = create_app()
         with get_db() as conn:
-            conn.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                         ("analyst", hash_password(PASSWORD)))
+            conn.execute("INSERT INTO users (username, password_hash, role) "
+                         "VALUES (?, ?, 'admin')", ("analyst", hash_password(PASSWORD)))
     # Never started, so the atexit shutdown must not try to stop them
     app_module._status_monitor.scheduler = None
     app_module._queue_processor.scheduler = None
@@ -61,11 +71,14 @@ def client(app):
     return app.test_client()
 
 
-def app_password_hash():
-    """The hash in the app's own database, which the session check always reads."""
+def sign_in_session(session):
+    """Fill a test session as a sign-in by ``analyst`` would."""
+    # The app's own database, which the session check always reads
     with get_db(os.environ["DATABASE_PATH"]) as conn:
-        return conn.execute("SELECT password_hash FROM users WHERE username = 'analyst'"
-                            ).fetchone()[0]
+        row = conn.execute("SELECT id, password_hash FROM users WHERE username = 'analyst'"
+                           ).fetchone()
+    session.update(auth="local", uid=row["id"], user="analyst",
+                   pwf=password_fingerprint(row["password_hash"]))
 
 
 def token(client):

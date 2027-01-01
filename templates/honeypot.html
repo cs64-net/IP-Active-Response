@@ -2,7 +2,7 @@
 {% block title %}Honey Pot — IP Active Response{% endblock %}
 
 {% block extra_head %}
-<style>
+<style nonce="{{ csp_nonce() }}">
     .honeypot-card {
         border-radius: 1rem;
         border: 1px solid rgba(255,255,255,0.06);
@@ -119,10 +119,12 @@
 <!-- Page Header with Refresh -->
 <div class="d-flex justify-content-between align-items-center mb-3">
     <h1 class="page-title mb-0">Honey Pot</h1>
-    <button type="button" class="btn btn-sm btn-outline-secondary" onclick="window.location.reload()">
+    <button type="button" class="btn btn-sm btn-outline-secondary" data-reload>
         <i class="bi bi-arrow-clockwise me-1"></i>Refresh
     </button>
 </div>
+
+{% include '_token_warnings.html' %}
 
 <!-- Summary Statistics Cards -->
 <div class="row g-3 mb-4">
@@ -164,7 +166,8 @@
     </div>
 </div>
 
-<!-- SIEM Forwarding Status -->
+{% if can('honeypot.update_settings') %}
+<!-- SIEM Forwarding Status: the destinations are part of the settings -->
 <div class="d-flex flex-wrap align-items-center gap-2 mb-4">
     <span class="small fw-semibold text-muted me-1"><i class="bi bi-broadcast me-1"></i>SIEM Forwarding:</span>
     {% if settings.elastic_enabled %}
@@ -184,6 +187,8 @@
     {% endif %}
 </div>
 
+{% endif %}
+
 <!-- Instance Overview -->
 <div class="card honeypot-card mb-4">
     <div class="card-header d-flex justify-content-between align-items-center">
@@ -191,11 +196,13 @@
         <span class="text-muted small">{{ instances | length }} instance{{ 's' if instances | length != 1 else '' }} registered</span>
     </div>
     <div class="card-body">
+        {% if can('honeypot.add_instance') %}
         <div class="mb-3">
             <button type="button" class="btn btn-success" data-bs-toggle="modal" data-bs-target="#hpWizard">
                 <i class="bi bi-plus-circle me-1"></i>Add honeypot
             </button>
         </div>
+        {% endif %}
 
         <!-- Instances Table -->
         <div class="table-responsive">
@@ -206,6 +213,7 @@
                         <th>IP Address</th>
                         <th>Services</th>
                         <th>Status</th>
+                        <th>Token expires</th>
                         <th>Registered</th>
                         <th>Last Alert</th>
                         <th>Alerts</th>
@@ -235,20 +243,41 @@
                                 <span class="badge bg-warning bg-opacity-25"><i class="bi bi-circle-fill text-warning me-1" style="font-size:.5rem"></i>Pending</span>
                             {% endif %}
                         </td>
+                        <td class="small text-nowrap">
+                            <div>{{ instance.token_expires_at[:16] ~ ' UTC' if instance.token_expires_at else '—' }}</div>
+                            {% if instance.expired %}
+                                <span class="badge bg-danger">Expired</span>
+                            {% else %}
+                                <span class="text-muted">{{ instance.time_left }}</span>
+                                {% if instance.expiring_soon %}<span class="badge bg-warning text-dark">Expiring soon</span>{% endif %}
+                            {% endif %}
+                        </td>
                         <td class="small text-muted">{{ instance.registered_at or '—' }}</td>
                         <td class="small text-muted">{{ instance.last_alert_at or '—' }}</td>
                         <td><span class="badge bg-primary bg-opacity-25">{{ instance.alert_count or 0 }}</span></td>
-                        <td>
+                        <td class="text-nowrap">
+                            <button type="button" class="btn btn-sm btn-outline-secondary" title="Extend token" aria-label="Extend the token of {{ instance.name }}"
+                                    data-token-action="extend" data-name="{{ instance.name }}"
+                                    data-url="{{ url_for('honeypot.extend_token', instance_id=instance.id) }}">
+                                <i class="bi bi-calendar-plus"></i>
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-warning" title="Regenerate token" aria-label="Regenerate the token of {{ instance.name }}"
+                                    data-token-action="regenerate" data-name="{{ instance.name }}"
+                                    data-url="{{ url_for('honeypot.regenerate_token', instance_id=instance.id) }}">
+                                <i class="bi bi-key"></i>
+                            </button>
+                            {% if can('honeypot.delete_instance') %}
                             <form method="POST" action="{{ url_for('honeypot.delete_instance', instance_id=instance.id) }}" class="d-inline" data-confirm="Delete instance {{ instance.name }}? This will also remove associated alerts, block entries, and unblock any IPs that were only blocked by this instance.">
                                 <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete instance">
                                     <i class="bi bi-trash"></i>
                                 </button>
                             </form>
+                            {% endif %}
                         </td>
                     </tr>
                     {% else %}
                     <tr>
-                        <td colspan="8" class="text-center text-muted py-4">
+                        <td colspan="9" class="text-center text-muted py-4">
                             <i class="bi bi-hdd-network d-block mb-2" style="font-size:2rem;opacity:0.3"></i>
                             No honeypots yet. Click Add honeypot to start.
                         </td>
@@ -300,6 +329,7 @@
     <div class="card-body" id="hp-blocked-list"></div>
 </div>
 
+{% if can('honeypot.update_settings') %}
 <!-- Settings -->
 <div class="card honeypot-card mb-4">
     <div class="card-header">
@@ -354,7 +384,10 @@
                 <div class="col-md-6">
                     <label for="elastic-api-key" class="form-label small fw-semibold">API Key</label>
                     <input type="password" class="form-control" id="elastic-api-key" name="elastic_api_key"
-                           value="" placeholder="{{ 'Saved. Leave blank to keep it' if settings.elastic_api_key else 'Optional API key' }}">
+                           value="" placeholder="{{ 'Saved. Blank keeps it for this host' if settings.elastic_api_key else 'Optional API key' }}">
+                    {% if settings.elastic_api_key_unreadable %}
+                    <div class="small text-danger mt-1">The stored API key cannot be decrypted, so alerts are not forwarded to Elasticsearch. Enter the key again.</div>
+                    {% endif %}
                 </div>
                 <div class="col-md-6 d-flex align-items-end">
                     <div class="form-check form-switch">
@@ -364,7 +397,7 @@
                     </div>
                 </div>
                 <div class="col-12">
-                    <button type="button" class="btn btn-sm btn-outline-info" id="test-elasticsearch-btn" onclick="testElasticsearch()">
+                    <button type="button" class="btn btn-sm btn-outline-info" id="test-elasticsearch-btn">
                         <i class="bi bi-plug me-1"></i>Test Connection
                     </button>
                     <span class="ms-2 small" id="test-elasticsearch-result"></span>
@@ -410,7 +443,7 @@
                     </select>
                 </div>
                 <div class="col-12">
-                    <button type="button" class="btn btn-sm btn-outline-warning" id="test-syslog-btn" onclick="testSyslog()">
+                    <button type="button" class="btn btn-sm btn-outline-warning" id="test-syslog-btn">
                         <i class="bi bi-plug me-1"></i>Test Connection
                     </button>
                     <span class="ms-2 small" id="test-syslog-result"></span>
@@ -429,6 +462,8 @@
     </div>
 </div>
 
+{% endif %}
+
 <!-- Deployment Guidance -->
 <div class="card honeypot-card mb-4">
     <div class="card-header">
@@ -446,18 +481,22 @@
                     &middot; Built {{ offline_bundle_info.last_built[:16]|replace('T', ' ') }}
                     {% endif %}
                 </span>
-                <button type="button" class="btn btn-sm btn-outline-info ms-auto" onclick="buildOfflineBundle(this)" title="Rebuild the offline bundle">
+                {% if can('honeypot.offline_bundle_build') %}
+                <button type="button" class="btn btn-sm btn-outline-info ms-auto" data-build-bundle title="Rebuild the offline bundle">
                     <i class="bi bi-arrow-clockwise me-1"></i>Rebuild
                 </button>
+                {% endif %}
             </div>
             {% else %}
             <div>
                 <span class="badge bg-warning bg-opacity-25"><i class="bi bi-exclamation-circle-fill text-warning me-1"></i>Not built</span>
                 <div class="d-flex align-items-center gap-2 mt-2">
                     <p class="small text-muted mb-0">No offline bundle available.</p>
-                    <button type="button" class="btn btn-sm btn-outline-success ms-auto" onclick="buildOfflineBundle(this)">
+                    {% if can('honeypot.offline_bundle_build') %}
+                    <button type="button" class="btn btn-sm btn-outline-success ms-auto" data-build-bundle>
                         <i class="bi bi-hammer me-1"></i>Build Bundle
                     </button>
+                    {% endif %}
                 </div>
             </div>
             {% endif %}
@@ -469,7 +508,8 @@
 
 {% block extra_scripts %}
 {% include '_honeypot_wizard.html' %}
-<script>
+{% include '_token_dialog.html' %}
+<script nonce="{{ csp_nonce() }}">
 (function() {
     // Initialize Bootstrap tooltips
     var tooltipTriggerList = [].slice.call(document.querySelectorAll('[data-bs-toggle="tooltip"]'));
@@ -577,6 +617,7 @@
                 if (e.port_scanner) flags.push(node('span', 'badge bg-info bg-opacity-25', 'Port Scanner'));
                 return flags.length ? group(flags) : node('span', 'text-muted', '—');
             }},
+            {% if can('honeypot.unblock_ip') %}
             {label: 'Actions', render: function(e) {
                 var form = node('form', 'd-inline');
                 form.method = 'POST';
@@ -589,6 +630,7 @@
                 form.append(button);
                 return form;
             }}
+            {% endif %}
         ],
         onData: function(data) {
             document.getElementById('hp-blocked-total').textContent = plural(data.blocked_total, 'IP') + ' blocked';
@@ -596,7 +638,11 @@
     });
 })();
 
+{% if can('honeypot.update_settings') %}
 // SIEM Test Connection handlers
+document.getElementById('test-elasticsearch-btn').addEventListener('click', testElasticsearch);
+document.getElementById('test-syslog-btn').addEventListener('click', testSyslog);
+
 function testElasticsearch() {
     var btn = document.getElementById('test-elasticsearch-btn');
     var result = document.getElementById('test-elasticsearch-result');
@@ -677,5 +723,6 @@ function testSyslog() {
     });
 }
 
+{% endif %}
 </script>
 {% endblock %}

@@ -4,17 +4,21 @@ from clients.net_security import GLOBAL_SETTINGS, apply_security, forget_host_ke
 import logging
 import threading
 
-from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
+from flask import (Blueprint, abort, flash, jsonify, redirect, render_template, request,
+                   session, url_for)
 
 from auth import login_required
 from config import Config
 from database import get_db
+from routes import sso_routes
+from security import can, key_file_path
+from services import access_audit, access_policy, api_docs, lifetime, stored_secrets
 from services import device_records, lockout, object_names, object_rename
 from services.blocklist_service import BlocklistService
 from services.device_manager import DeviceManager
 from services.push_orchestrator import device_lock
 from services.rules_engine import RulesEngine
-from services.server_address import normalize_server_url
+from services.server_address import configured_server_url, normalize_server_url, public_url
 from services.settings import SETTINGS, clamp, validate_settings
 from services.status_monitor import StatusMonitor
 from clients.pfsense_client import PfSenseClient
@@ -25,30 +29,75 @@ settings_bp = Blueprint("settings", __name__)
 
 
 
+SECTIONS = ("general", "engine", "security", "users", "sso", "honeypot", "api")
+
+
+def _section(name):
+    return redirect(url_for("settings.section", section=name))
+
+
 @settings_bp.route("/settings")
 @login_required
 def index():
-    """Render settings page with devices list and current app settings."""
-    db_path = Config.DATABASE_PATH
-    device_manager = DeviceManager(db_path=db_path)
+    """Send each Role to the first section it can use."""
+    if can("settings.section"):
+        return _section("general")
+    if can("settings.honeypot_section"):
+        return _section("honeypot")
+    return redirect(url_for("settings.account"))
 
-    try:
-        devices = device_manager.get_all_devices()
-    except Exception as e:
-        logger.error("Error fetching devices: %s", e)
-        devices = []
 
+@settings_bp.route("/settings/account")
+@login_required
+def account():
+    """The one section every User has: their own password."""
+    return render_template("settings/account.html", section="account")
+
+
+@settings_bp.route("/settings/api/docs")
+@login_required
+def api_docs_page():
+    """The external API documentation (Requirements 10.1 to 10.5)."""
+    base = (public_url() or request.url_root).rstrip("/")
+    return render_template("settings/api_docs.html", section="api", base_url=base,
+                           endpoints=api_docs.documentation(base),
+                           permissions=access_policy.PERMISSIONS,
+                           key_placeholder=api_docs.KEY_PLACEHOLDER,
+                           token_placeholder=api_docs.TOKEN_PLACEHOLDER,
+                           lifetime=lifetime)
+
+
+@settings_bp.route("/settings/honeypot")
+@login_required
+def honeypot_section():
+    """The one section a Honeypot_Admin shares with the Admin.
+
+    Its own endpoint, so that the policy can allow it without the others. It
+    takes precedence over ``/settings/<section>``.
+    """
+    return render_template("settings/honeypot.html", section="honeypot",
+                           settings={"honeypot_server_url": configured_server_url()})
+
+
+@settings_bp.route("/settings/<section>")
+@login_required
+def section(section):
+    """One Admin section of Settings, each at its own address."""
+    if section not in SECTIONS:
+        abort(404)
     try:
-        with get_db(db_path) as conn:
+        with get_db(Config.DATABASE_PATH) as conn:
             row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
         settings = dict(row) if row else {}
     except Exception as e:
         logger.error("Error fetching app settings: %s", e)
         settings = {}
     settings.update(_engine_values(settings))
+    context = sso_routes.page_context() if section == "sso" else {}
 
-    return render_template("settings.html", devices=devices, settings=settings,
-                           engine_settings=SETTINGS)
+    return render_template(f"settings/{section}.html", section=section, settings=settings,
+                           engine_settings=SETTINGS, **context,
+                           key_file=key_file_path(Config.SECRET_KEY, Config.DATABASE_PATH))
 
 
 def _engine_values(row):
@@ -69,6 +118,8 @@ def _save_settings(db_path, values):
 @login_required
 def update():
     """Validate and save the engine settings submitted by the Settings page."""
+    # The default object name is on General; every other field is on Engine
+    page = "general" if "default_object_name" in request.form else "engine"
     values, errors = validate_settings(request.form, from_form=True)
     # Blank means "leave unchanged". Only new devices get the default.
     default_name = request.form.get("default_object_name", "").strip()
@@ -81,7 +132,7 @@ def update():
     if errors:
         values = {}
         flash(f"Settings not saved: {'; '.join(errors)}.", "error")
-        return redirect(url_for("settings.index"))
+        return _section(page)
 
     try:
         if values:
@@ -91,7 +142,23 @@ def update():
         logger.error("Error saving settings: %s", e)
         flash("An unexpected error occurred while saving settings.", "error")
 
-    return redirect(url_for("settings.index"))
+    return _section(page)
+
+@settings_bp.route("/settings/animations", methods=["POST"])
+@login_required
+def update_animations():
+    """Turn the Web UI's animations on or off for everyone (an unchecked box is off)."""
+    on = 1 if request.form.get("animations_enabled") else 0
+    with get_db(Config.DATABASE_PATH) as conn:
+        changed = conn.execute(
+            "UPDATE app_settings SET animations_enabled = ? "
+            "WHERE id = 1 AND COALESCE(animations_enabled, 0) != ?", (on, on)).rowcount
+    if changed:
+        access_audit.record(access_audit.CHANGE, f"Turned animations {'on' if on else 'off'}",
+                            user=session.get("user"), animations_enabled=bool(on))
+    flash(f"Animations turned {'on' if on else 'off'}.")
+    return _section("general")
+
 
 @settings_bp.route("/settings/connection-security", methods=["POST"])
 @login_required
@@ -104,7 +171,7 @@ def update_connection_security():
             values,
         )
     flash("Connection security settings saved.")
-    return redirect(url_for("settings.index"))
+    return _section("security")
 
 
 @settings_bp.route("/settings/honeypot-server", methods=["POST"])
@@ -115,11 +182,11 @@ def update_honeypot_server():
         url = normalize_server_url(request.form.get("honeypot_server_url", ""), request.host_url)
     except ValueError as e:
         flash(str(e), "error")
-        return redirect(url_for("settings.index"))
+        return _section("honeypot")
     with get_db(Config.DATABASE_PATH) as conn:
         conn.execute("UPDATE app_settings SET honeypot_server_url = ? WHERE id = 1", (url,))
     flash(f"Honeypot server address saved: {url}" if url else "Honeypot server address cleared.")
-    return redirect(url_for("settings.index"))
+    return _section("honeypot")
 
 
 @settings_bp.route("/settings/forget-host-keys", methods=["POST"])
@@ -127,7 +194,7 @@ def update_honeypot_server():
 def forget_ssh_host_keys():
     forget_host_keys()
     flash("Saved SSH host keys removed.")
-    return redirect(url_for("settings.index"))
+    return _section("security")
 
 
 @settings_bp.route("/settings/engine-config")
@@ -301,7 +368,7 @@ def create_floating_rule(device_id):
         client = PfSenseClient(
             host=device["hostname"],
             username=device.get("web_username", ""),
-            password=device.get("web_password", ""),
+            password=stored_secrets.reveal(device, db_path).get("web_password") or "",
             alias_name=device.get("group_name"),
         )
         apply_security(client, device)
@@ -419,7 +486,7 @@ def setup_device(device_id):
                 client = PfSenseClient(
                     host=device["hostname"],
                     username=device.get("web_username", ""),
-                    password=device.get("web_password", ""),
+                    password=stored_secrets.reveal(device, db_path).get("web_password") or "",
                     alias_name=device.get("group_name"),
                 )
                 apply_security(client, device)
@@ -507,7 +574,7 @@ def switch_block_method(device_id):
             client = PfSenseClient(
                 host=device["hostname"],
                 username=device.get("web_username", ""),
-                password=device.get("web_password", ""),
+                password=stored_secrets.reveal(device, db_path).get("web_password") or "",
                 alias_name=device.get("group_name"),
             )
             apply_security(client, device)

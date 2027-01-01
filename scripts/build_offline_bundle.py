@@ -3,7 +3,8 @@
 
 The bundle carries its own Python interpreter and every Python package, so the
 target needs no python3, pip, compiler or package repository. It works on any
-glibc 2.17+ Linux on x86_64 or aarch64.
+glibc 2.17+ Linux on x86_64 or aarch64. The build machine needs no installed pip
+either: a pinned pip wheel is downloaded, run once and discarded.
 
 This script needs internet access and Python 3.11+. The target does not.
 
@@ -42,6 +43,13 @@ PYTHON_SHA256 = {
 }
 ARCHES = tuple(PYTHON_SHA256)
 
+# The container image ships without pip, so each build runs this wheel directly.
+# To update: change the URL and SHA-256 digest together.
+PIP_URL = ("https://files.pythonhosted.org/packages/81/58/"
+           "267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/"
+           "pip-26.3.1-py3-none-any.whl")
+PIP_SHA256 = "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"
+
 # Needed by the SNMP and LLMNR modules; optional in OpenCanary's own metadata.
 EXTRA_PACKAGES = ["scapy"]
 
@@ -76,8 +84,17 @@ def read_dependencies(source_dir: str) -> List[str]:
     return packages + EXTRA_PACKAGES
 
 
-def _pip(*args: str) -> None:
-    subprocess.run([sys.executable, "-m", "pip", *args], check=True,
+def _download_pip(dest_dir: str) -> str:
+    """Return a path that runs the pinned pip straight from its wheel."""
+    wheel = os.path.join(dest_dir, PIP_URL.rsplit("/", 1)[1])
+    urllib.request.urlretrieve(PIP_URL, wheel)
+    if _sha256(wheel) != PIP_SHA256:
+        raise OSError("Checksum mismatch for pip; refusing to run it")
+    return os.path.join(wheel, "pip")
+
+
+def _pip(pip: str, *args: str) -> None:
+    subprocess.run([sys.executable, pip, *args], check=True,
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
@@ -142,18 +159,19 @@ def build_offline_bundle(
         pythons = os.path.join(staging, "python")
         os.makedirs(wheels)
         os.makedirs(pythons)
+        pip = _download_pip(work)
 
         # Source-only packages and OpenCanary itself become wheels here, so the
         # target never has to build anything.
-        _pip("wheel", "--no-deps", "--wheel-dir", wheels, *SOURCE_ONLY)
+        _pip(pip, "wheel", "--no-deps", "--wheel-dir", wheels, *SOURCE_ONLY)
         source = os.path.join(work, "opencanary-src")
         shutil.copytree(source_dir, source, ignore=shutil.ignore_patterns(".git", "test"))
         _normalize_line_endings(glob.glob(os.path.join(source, "bin", "*")))
-        _pip("wheel", "--no-deps", "--wheel-dir", wheels, source)
+        _pip(pip, "wheel", "--no-deps", "--wheel-dir", wheels, source)
 
         for arch in arches:
             _download_python(arch, pythons)
-            _pip("download", "--dest", wheels, "--find-links", wheels,
+            _pip(pip, "download", "--dest", wheels, "--find-links", wheels,
                  "--only-binary=:all:", "--implementation", "cp",
                  "--python-version", PYTHON_VERSION,
                  "--platform", f"manylinux2014_{arch}",

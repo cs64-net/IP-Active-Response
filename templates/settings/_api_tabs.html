@@ -1,0 +1,10 @@
+<ul class="nav nav-tabs mb-3">
+    {% for endpoint, href, label in [
+        ('settings.section', url_for('settings.section', section='api'), 'API keys'),
+        ('settings.api_docs_page', url_for('settings.api_docs_page'), 'Documentation')] %}
+    <li class="nav-item">
+        <a class="nav-link{% if request.endpoint == endpoint %} active{% endif %}" href="{{ href }}"
+           {% if request.endpoint == endpoint %}aria-current="page"{% endif %}>{{ label }}</a>
+    </li>
+    {% endfor %}
+</ul>

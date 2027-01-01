@@ -1,0 +1,157 @@
+{% extends "settings/_layout.html" %}
+
+{% block section %}
+<div class="card settings-card mb-4">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-sliders me-2"></i>Application Settings</h5>
+    </div>
+    <div class="card-body">
+        <form method="POST" action="{{ url_for('settings.update') }}">
+            <div class="row g-3">
+            <div class="col-md-8">
+                <label for="default_object_name" class="form-label small fw-semibold">Default object name</label>
+                <input type="text" class="form-control" id="default_object_name" name="default_object_name"
+                       value="{{ settings.default_object_name or 'SOC_BLOCKLIST' }}" maxlength="31" aria-describedby="default_object_name-help">
+                <div class="form-text" id="default_object_name-help">Blocklist object name for devices added without their own name. Existing devices keep their names. Letters, digits and _, starting with a letter, at most 31 characters. Default: SOC_BLOCKLIST.</div>
+            </div>
+            </div>
+            <button type="submit" class="btn btn-primary mt-3"><i class="bi bi-check-lg me-1"></i>Save Settings</button>
+        </form>
+    </div>
+</div>
+
+<div class="card settings-card mb-4">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-display me-2"></i>Appearance</h5>
+    </div>
+    <div class="card-body">
+        <form method="POST" action="{{ url_for('settings.update_animations') }}">
+            <div class="form-check form-switch">
+                <input class="form-check-input" type="checkbox" role="switch" id="animations_enabled" name="animations_enabled" value="1"
+                       {% if settings.animations_enabled %}checked{% endif %} aria-describedby="animations_enabled-help">
+                <label class="form-check-label small fw-semibold" for="animations_enabled">Animations</label>
+            </div>
+            <div class="form-text" id="animations_enabled-help">Fade-ins, hover movement and transitions, for everyone who uses this server. Loading spinners always turn. A browser that asks for reduced motion gets none. Default: off.</div>
+            <button type="submit" class="btn btn-primary mt-3"><i class="bi bi-check-lg me-1"></i>Save Appearance</button>
+        </form>
+    </div>
+</div>
+<div class="card settings-card mb-4">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-shield-lock me-2"></i>Protected addresses</h5>
+    </div>
+    <div class="card-body">
+        <div class="row g-3">
+            <div class="col-12">
+                <label class="form-label small fw-semibold">
+                    <i class="bi bi-shield-lock me-1"></i>Protected IP Ranges
+                    <small class="text-body-secondary fw-normal ms-1">IPs within these ranges cannot be blocked</small>
+                </label>
+                <div class="d-flex gap-2 mb-2">
+                    <input type="text" class="form-control form-control-sm" id="new-protected-range"
+                           placeholder="e.g. 10.0.0.0/8" style="max-width:300px;font-family:'Courier New',Courier,monospace;font-size:0.85rem">
+                    <button type="button" class="btn btn-sm btn-outline-success" id="add-protected-range-btn">
+                        <i class="bi bi-plus-lg me-1"></i>Add
+                    </button>
+                </div>
+                <div id="protected-range-result" class="small mb-2"></div>
+                <div id="protected-ranges-list">
+                    <span class="text-muted small"><span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Loading...</span>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+{{ super() }}
+<script nonce="{{ csp_nonce() }}">
+(function() {
+    // === Protected IP Ranges ===
+    function loadProtectedRanges() {
+        fetch('/settings/protected-ranges')
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            var container = document.getElementById('protected-ranges-list');
+            if (!data.ranges || data.ranges.length === 0) {
+                container.innerHTML = '<span class="text-muted small">No protected ranges defined.</span>';
+                return;
+            }
+            var html = '';
+            data.ranges.forEach(function(range) {
+                html += '<span class="badge bg-secondary bg-opacity-50 me-1 mb-1 py-2 px-3" style="font-family:\'Courier New\',Courier,monospace;font-size:0.85rem">'
+                      + esc(range)
+                      + ' <button type="button" class="btn-close btn-close-white ms-2 remove-range-btn" style="font-size:0.6rem" data-range="' + esc(range) + '" aria-label="Remove"></button>'
+                      + '</span>';
+            });
+            container.innerHTML = html;
+
+            // Bind remove buttons
+            container.querySelectorAll('.remove-range-btn').forEach(function(btn) {
+                btn.addEventListener('click', function() {
+                    var range = this.getAttribute('data-range');
+                    fetch('/settings/protected-ranges/remove', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({range: range})
+                    })
+                    .then(function(r) { return r.json(); })
+                    .then(function(data) {
+                        var resultDiv = document.getElementById('protected-range-result');
+                        if (data.success) {
+                            loadProtectedRanges();
+                            resultDiv.innerHTML = '<span class="text-success">' + esc(data.message) + '</span>';
+                        } else {
+                            resultDiv.innerHTML = '<span class="text-danger">' + esc(data.message) + '</span>';
+                        }
+                        setTimeout(function() { resultDiv.innerHTML = ''; }, 3000);
+                    });
+                });
+            });
+        });
+    }
+    loadProtectedRanges();
+
+    document.getElementById('add-protected-range-btn').addEventListener('click', function() {
+        var input = document.getElementById('new-protected-range');
+        var range = input.value.trim();
+        var resultDiv = document.getElementById('protected-range-result');
+        if (!range) return;
+
+        this.disabled = true;
+        var btn = this;
+
+        fetch('/settings/protected-ranges/add', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({range: range})
+        })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            if (data.success) {
+                input.value = '';
+                loadProtectedRanges();
+                resultDiv.innerHTML = '<span class="text-success">' + esc(data.message) + '</span>';
+            } else {
+                resultDiv.innerHTML = '<span class="text-danger">' + esc(data.message) + '</span>';
+            }
+            btn.disabled = false;
+            setTimeout(function() { resultDiv.innerHTML = ''; }, 3000);
+        })
+        .catch(function() {
+            resultDiv.innerHTML = '<span class="text-danger">Request failed.</span>';
+            btn.disabled = false;
+        });
+    });
+
+    // Allow Enter key in the input
+    document.getElementById('new-protected-range').addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            document.getElementById('add-protected-range-btn').click();
+        }
+    });
+})();
+</script>
+{% endblock %}

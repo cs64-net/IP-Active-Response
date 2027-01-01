@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import requests
 
 from database import get_db
+from services import stored_secrets, vault
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,9 @@ FACILITY_MAP = {
     "local6": 22,
     "local7": 23,
 }
+
+
+_BAD_KEY = "The API key has characters that cannot be sent in a header."
 
 
 class ElasticsearchClient:
@@ -71,8 +75,11 @@ class ElasticsearchClient:
                 logger.error(
                     "Elasticsearch returned HTTP %d: %s",
                     resp.status_code,
-                    resp.text,
+                    # The server may echo the request headers
+                    resp.text.replace(api_key, "***") if api_key else resp.text,
                 )
+        except requests.exceptions.InvalidHeader:
+            logger.error("Elasticsearch connection error: %s", _BAD_KEY)
         except requests.exceptions.RequestException as exc:
             logger.error("Elasticsearch connection error: %s", exc)
 
@@ -98,6 +105,9 @@ class ElasticsearchClient:
             if resp.ok:
                 return {"success": True, "message": "Connected to Elasticsearch cluster"}
             return {"success": False, "message": f"HTTP {resp.status_code} from server"}
+        except requests.exceptions.InvalidHeader:
+            # Its text quotes the header, and so the API key
+            return {"success": False, "message": _BAD_KEY}
         except requests.exceptions.RequestException as exc:
             return {"success": False, "message": str(exc)}
 
@@ -258,7 +268,10 @@ class AlertForwarder:
         settings = self._read_settings()
 
         # Elasticsearch forwarding
-        if settings.get("elastic_enabled"):
+        if settings.get("elastic_enabled") and settings.get("elastic_api_key_unreadable"):
+            logger.error("Alert not forwarded to Elasticsearch: the stored API key cannot "
+                         "be decrypted. Enter it again in the Honeypot settings.")
+        elif settings.get("elastic_enabled"):
             try:
                 alert_doc = self._build_es_document(alert_data)
                 self._es_client.send(alert_doc, settings)
@@ -308,11 +321,18 @@ class AlertForwarder:
                     " FROM app_settings WHERE id = 1"
                 ).fetchone()
                 if row:
+                    unreadable = {}
+                    try:
+                        api_key = stored_secrets.open_elastic_key(
+                            row["elastic_api_key"], self.db_path)
+                    except vault.DecryptError:
+                        api_key, unreadable = "", {"elastic_api_key_unreadable": True}
                     return {
+                        **unreadable,
                         "elastic_enabled": row["elastic_enabled"] if row["elastic_enabled"] is not None else 0,
                         "elastic_host": row["elastic_host"],
                         "elastic_index": row["elastic_index"] or "honeypot-alerts",
-                        "elastic_api_key": row["elastic_api_key"],
+                        "elastic_api_key": api_key or None,
                         "elastic_tls_verify": row["elastic_tls_verify"] if row["elastic_tls_verify"] is not None else 1,
                         "syslog_enabled": row["syslog_enabled"] if row["syslog_enabled"] is not None else 0,
                         "syslog_host": row["syslog_host"],

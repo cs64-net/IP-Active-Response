@@ -9,7 +9,7 @@ from auth import login_required
 from config import Config
 from database import get_db
 from routes.preview import preview_failure, preview_result
-from services import paging
+from services import paging, redaction
 from services.feed_manager import FeedManager
 from services.feed_scheduler import FeedScheduler
 from services.feed_types import FeedFetchError
@@ -36,6 +36,33 @@ def _get_feed_manager() -> FeedManager:
 def _get_feed_scheduler() -> Optional[FeedScheduler]:
     """Return the module-level FeedScheduler instance."""
     return _feed_scheduler
+
+
+def create_and_sync_feed(name: str, url: str, refresh_interval: int, enabled: bool,
+                         user: str = None):
+    """Create a feed, sync its IPs and schedule it. Used by the form and the external API.
+
+    Returns (feed, warning or None, synced IP count). Raises ValueError on invalid input.
+    """
+    manager = _get_feed_manager()
+    feed = manager.create_feed(name, url, refresh_interval, enabled, user=user)
+    warning = None
+    # Immediately sync the feed IPs to blocklist and devices
+    try:
+        refresh_result = manager.refresh_feed(feed["id"], trigger="initial", user=user)
+        ip_count = refresh_result.get("ips_added", 0)
+        # IP count warning if present (Requirements 1.1, 1.3)
+        if refresh_result.get("ip_count_warning"):
+            warning = refresh_result.get("ip_count_warning_message")
+    except Exception as refresh_err:
+        logger.warning("Initial refresh for feed '%s' failed: %s", name,
+                       redaction.feed_error(refresh_err, url))
+        ip_count = feed.get('last_fetch_ip_count', 0)
+    # Schedule if enabled
+    scheduler = _get_feed_scheduler()
+    if scheduler and enabled:
+        scheduler.schedule_feed(feed["id"], refresh_interval)
+    return feed, warning, ip_count
 
 
 @feed_bp.route("/feeds")
@@ -72,28 +99,17 @@ def add_feed():
         flash("Refresh interval must be a valid integer.", "error")
         return redirect(url_for("feeds.index"))
 
-    manager = _get_feed_manager()
     try:
-        feed = manager.create_feed(name, url, refresh_interval, enabled)
-        # Immediately sync the feed IPs to blocklist and devices
-        try:
-            refresh_result = manager.refresh_feed(feed["id"], trigger="initial")
-            ip_count = refresh_result.get("ips_added", 0)
-            # Flash IP count warning if present (Requirements 1.1, 1.3)
-            if refresh_result.get("ip_count_warning") and refresh_result.get("ip_count_warning_message"):
-                flash(refresh_result["ip_count_warning_message"], "warning")
-        except Exception as refresh_err:
-            logger.warning("Initial refresh for feed '%s' failed: %s", name, refresh_err)
-            ip_count = feed.get('last_fetch_ip_count', 0)
-        # Schedule if enabled
-        scheduler = _get_feed_scheduler()
-        if scheduler and enabled:
-            scheduler.schedule_feed(feed["id"], refresh_interval)
+        _, warning, ip_count = create_and_sync_feed(name, url, refresh_interval, enabled)
+        if warning:
+            flash(warning, "warning")
         flash(f"Feed '{name}' created with {ip_count} IPs synced.")
     except ValueError as e:
-        flash(str(e), "error")
+        # A feed URL can carry a credential, and fetch errors quote it
+        flash(redaction.feed_error(e, url), "error")
     except Exception as e:
-        logger.error("Unexpected error creating feed '%s': %s", name, e)
+        logger.error("Unexpected error creating feed '%s': %s", name,
+                     redaction.feed_error(e, url))
         flash("An unexpected error occurred while creating the feed.", "error")
 
     return redirect(url_for("feeds.index"))
@@ -119,7 +135,7 @@ def preview_feed():
         manager._validate_url(url)
         result = manager.feed_parser.fetch_and_parse(url)
     except (ValueError, FeedFetchError) as e:
-        return preview_failure(str(e))
+        return preview_failure(redaction.feed_error(e, url))
     if not result.ip_set:
         return preview_failure("Test fetch returned zero valid IPs")
     return preview_result(len(result.ip_set), replaced)
@@ -139,7 +155,19 @@ def edit_feed(feed_id):
     if name:
         kwargs["name"] = name
     if url:
-        kwargs["url"] = url
+        try:
+            stored = manager.get_feed(feed_id)["url"]
+        except ValueError as e:
+            flash(str(e), "error")
+            return redirect(url_for("feeds.index"))
+        shown = redaction.mask_url(stored)
+        # The form is filled with the masked URL; sent back as it is, it changes nothing
+        if url != shown:
+            if shown != stored and redaction.MASK in url:
+                flash("To change this URL, enter it in full, including the credential.",
+                      "error")
+                return redirect(url_for("feeds.index"))
+            kwargs["url"] = url
     if interval_str:
         try:
             kwargs["refresh_interval"] = int(interval_str)
@@ -166,7 +194,7 @@ def edit_feed(feed_id):
 
         flash(f"Feed '{feed.get('name', feed_id)}' updated.")
     except ValueError as e:
-        flash(str(e), "error")
+        flash(redaction.feed_error(e, url), "error")
     except Exception as e:
         logger.error("Unexpected error updating feed %d: %s", feed_id, e)
         flash("An unexpected error occurred while updating the feed.", "error")
@@ -251,11 +279,12 @@ def refresh_feed(feed_id):
 
 
 _FEED_VIEW = paging.View(
-    sorts={"name": "name", "url": "url", "interval": "refresh_interval", "enabled": "enabled",
+    # Sorting or searching the stored URL would reveal the credential in it
+    sorts={"name": "name", "url": "mask_url(url)", "interval": "refresh_interval", "enabled": "enabled",
            "last_fetch": "last_fetch_time", "status": "last_fetch_status",
            "ip_count": "last_fetch_ip_count", "created": "created_at"},
     default_sort="-created",
-    search=("name", "url"),
+    search=("name", "mask_url(url)"),
     filters={"status": ("last_fetch_status", ("success", "failed", "pending")),
              "enabled": ("enabled", ("0", "1"))},
 )
@@ -268,8 +297,11 @@ def api_feeds():
     query = paging.parse(request.args, _FEED_VIEW)
     try:
         with get_db(Config.DATABASE_PATH) as conn:
+            conn.create_function("mask_url", 1, redaction.mask_url, deterministic=True)
             page = paging.fetch(conn, query, "*", "feeds",
                                 where=("substr(name, 1, 5) != 'Geo: '",))
+        for feed in page["items"]:
+            feed["url"] = redaction.mask_url(feed["url"])
         return jsonify({"success": True, **page})
     except Exception as e:
         logger.error("Error fetching feeds for API: %s", e)

@@ -3,20 +3,26 @@
 import json
 import logging
 import os
+import re
+import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager
 
-from werkzeug.security import generate_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from config import Config
+from services import clock, lifetime, stored_secrets
 from services.ip_validation import parse_network
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT UNIQUE NOT NULL,
-    password_hash TEXT NOT NULL
+    password_hash TEXT NOT NULL,
+    must_change_password INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL DEFAULT 'soc_operator'
+        CHECK (role IN ('admin', 'honeypot_admin', 'privileged_soc_operator', 'soc_operator'))
 );
 
 CREATE TABLE IF NOT EXISTS block_entries (
@@ -149,6 +155,48 @@ CREATE TABLE IF NOT EXISTS feed_entries (
 CREATE INDEX IF NOT EXISTS idx_feed_entries_feed_id ON feed_entries(feed_id);
 CREATE INDEX IF NOT EXISTS idx_feed_entries_ip ON feed_entries(ip_address);
 
+-- AUTOINCREMENT: a removed connection's ID must never name another one, since
+-- sessions, redirect addresses and secret ciphertext refer to it
+CREATE TABLE IF NOT EXISTS sso_connections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    preset TEXT NOT NULL CHECK (preset IN ('entra', 'cloudflare', 'generic')),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    issuer TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    secret_enc TEXT NOT NULL DEFAULT '',
+    scopes TEXT NOT NULL,
+    group_claim TEXT NOT NULL DEFAULT 'groups',
+    default_access TEXT NOT NULL DEFAULT 'none'
+        CHECK (default_access IN ('none', 'soc_operator', 'privileged_soc_operator', 'honeypot_admin', 'admin')),
+    -- Raised on disable, so sessions from before stay ended after a new enable
+    generation INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sso_group_mappings (
+    connection_id INTEGER NOT NULL REFERENCES sso_connections(id) ON DELETE CASCADE,
+    group_value TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('admin', 'honeypot_admin', 'privileged_soc_operator', 'soc_operator')),
+    PRIMARY KEY (connection_id, group_value)
+);
+CREATE TABLE IF NOT EXISTS sso_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    connection_id INTEGER NOT NULL REFERENCES sso_connections(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    name TEXT,
+    email TEXT,
+    role TEXT NOT NULL CHECK (role IN ('admin', 'honeypot_admin', 'privileged_soc_operator', 'soc_operator')),
+    last_login_at TIMESTAMP,
+    UNIQUE (connection_id, subject)
+);
+CREATE TABLE IF NOT EXISTS sso_requests (
+    state TEXT PRIMARY KEY,
+    connection_id INTEGER NOT NULL REFERENCES sso_connections(id) ON DELETE CASCADE,
+    nonce TEXT NOT NULL,
+    code_verifier TEXT NOT NULL,
+    browser TEXT NOT NULL,
+    test INTEGER NOT NULL DEFAULT 0,
+    expires_at TIMESTAMP NOT NULL
+);
 CREATE TABLE IF NOT EXISTS api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -572,8 +620,128 @@ def _migrate_engine_schema(conn):
     _create_device_tables(conn)
 
 
+def _add_password_change_flag(conn):
+    """Add the flag once, setting it where the old default password is in use."""
+    if "must_change_password" in {row[1] for row in conn.execute("PRAGMA table_info(users)")}:
+        return
+    conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
+    row = conn.execute("SELECT id, password_hash FROM users WHERE username = ?",
+                       (Config.DEFAULT_ADMIN_USER,)).fetchone()
+    if row and check_password_hash(row[1], Config.LEGACY_ADMIN_PASSWORD):
+        conn.execute("UPDATE users SET must_change_password = 1 WHERE id = ?", (row[0],))
+
+
+# The values of the role CHECK constraints, and what they were with two Roles
+_ROLE_CHECK = "('admin', 'honeypot_admin', 'privileged_soc_operator', 'soc_operator')"
+_ACCESS_CHECK = ("('none', 'soc_operator', 'privileged_soc_operator', "
+                 "'honeypot_admin', 'admin')")
+_TWO_ROLE_CHECKS = (("('admin', 'soc_operator')", _ROLE_CHECK),
+                    ("('none', 'soc_operator', 'admin')", _ACCESS_CHECK))
+
+
+def _widen_role_checks(conn):
+    """Let the role columns of an existing database hold all four Roles.
+
+    SQLite cannot change a CHECK constraint, so each table is rebuilt from its own
+    definition with rows and ID counter kept, in one transaction. Foreign keys are
+    off meanwhile: dropping ``sso_connections`` would otherwise delete the rows
+    that refer to it.
+    """
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for table in ("users", "sso_connections", "sso_group_mappings", "sso_users"):
+            sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' "
+                               "AND name = ?", (table,)).fetchone()[0]
+            wider = sql
+            for old, new in _TWO_ROLE_CHECKS:
+                wider = wider.replace(old, new)
+            if wider == sql:
+                continue
+            counter = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = ?",
+                                   (table,)).fetchone() if "AUTOINCREMENT" in sql else None
+            conn.execute(re.sub(r'^CREATE TABLE\s+"?\w+"?', f"CREATE TABLE {table}_new",
+                                wider, count=1))
+            conn.execute(f"INSERT INTO {table}_new SELECT * FROM {table}")
+            conn.execute(f"DROP TABLE {table}")
+            conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+            if counter:  # a removed row's ID must not be given out again
+                conn.execute("DELETE FROM sqlite_sequence WHERE name = ?", (table,))
+                conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
+                             (table, counter[0]))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
+def _add_role_column(conn):
+    """Add roles once. Every account that existed before them becomes an Admin.
+
+    One transaction, so that no interruption leaves the accounts without an Admin.
+    """
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    if "role" not in {row[1] for row in conn.execute("PRAGMA table_info(users)")}:
+        conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL "
+                     f"DEFAULT 'soc_operator' CHECK (role IN {_ROLE_CHECK})")
+        conn.execute("UPDATE users SET role = 'admin'")
+    conn.commit()
+
+
+def _add_lifetime_columns(conn):
+    """Add API key permissions and secret expiry once.
+
+    Keys and honeypot tokens that existed before them keep what they could do and
+    last the longest Lifetime from now. One transaction, so that no interruption
+    leaves a column added and its rows empty.
+    """
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    expiry = lifetime.expires_at(clock.now(), lifetime.MAX_DAYS)
+    for table, column, definition, value in (
+        ("api_keys", "permissions", "TEXT", "view,add_ips,delete_ips"),
+        ("api_keys", "expires_at", "TIMESTAMP", expiry),
+        ("honeypot_instances", "token_expires_at", "TIMESTAMP", expiry),
+    ):
+        if column not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            conn.execute(f"UPDATE {table} SET {column} = ?", (value,))
+    conn.commit()
+
+
+def _seed_first_account(conn):
+    """Create the first account of a new installation.
+
+    Returns the generated one-time password, or None when no account was needed
+    or the operator supplied ``ADMIN_PASSWORD``.
+    """
+    if conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+        return None
+    supplied = os.environ.get("ADMIN_PASSWORD")
+    password = supplied or secrets.token_urlsafe(15)
+    must_change = not supplied or supplied == Config.LEGACY_ADMIN_PASSWORD
+    conn.execute(
+        "INSERT INTO users (username, password_hash, must_change_password, role)"
+        " VALUES (?, ?, ?, 'admin')",
+        (Config.DEFAULT_ADMIN_USER,
+         generate_password_hash(password, method="pbkdf2:sha256"), int(must_change)),
+    )
+    return None if supplied else password
+
+
+def _announce_password(password):
+    """Show the one-time password on the console. It must never reach a logger."""
+    print(f"\nFirst sign-in: username '{Config.DEFAULT_ADMIN_USER}', one-time password "
+          f"'{password}'\nIt is shown only once and must be changed at first sign-in.\n",
+          flush=True)
+
+
 def init_db(db_path=None):
-    """Initialize the database: create tables, seed default admin user and app settings.
+    """Initialize the database: create tables, seed the first account and app settings.
 
     Args:
         db_path: Path to the SQLite database file. Defaults to Config.DATABASE_PATH.
@@ -835,6 +1003,10 @@ def init_db(db_path=None):
         if "honeypot_staleness_threshold" not in settings_cols:
             conn.execute("ALTER TABLE app_settings ADD COLUMN honeypot_staleness_threshold INTEGER DEFAULT 3600")
 
+        # Set once no plaintext secret is left in the database files
+        if "secrets_scrubbed" not in settings_cols:
+            conn.execute("ALTER TABLE app_settings ADD COLUMN secrets_scrubbed INTEGER DEFAULT 0")
+
         # SIEM forwarding: add Elasticsearch and Syslog configuration columns
         if "elastic_enabled" not in settings_cols:
             conn.execute("ALTER TABLE app_settings ADD COLUMN elastic_enabled INTEGER DEFAULT 0")
@@ -911,21 +1083,22 @@ def init_db(db_path=None):
         if "service_ports" not in {row[1] for row in cursor.fetchall()}:
             conn.execute("ALTER TABLE honeypot_instances ADD COLUMN service_ports TEXT DEFAULT '{}'")
 
-        for table, column in (("app_settings", "honeypot_server_url"), ("honeypot_instances", "server_url")):
+        for table, column in (("app_settings", "honeypot_server_url"), ("honeypot_instances", "server_url"),
+                              ("app_settings", "public_url")):
             if column not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT DEFAULT ''")
 
-        # Seed default admin user if not exists
-        existing = conn.execute(
-            "SELECT id FROM users WHERE username = ?",
-            (Config.DEFAULT_ADMIN_USER,),
-        ).fetchone()
-        if existing is None:
-            password_hash = generate_password_hash(os.environ.get("ADMIN_PASSWORD") or Config.DEFAULT_ADMIN_PASSWORD, method="pbkdf2:sha256")
-            conn.execute(
-                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                (Config.DEFAULT_ADMIN_USER, password_hash),
-            )
+        if "sso_primary" not in {row[1] for row in conn.execute("PRAGMA table_info(app_settings)")}:
+            conn.execute("ALTER TABLE app_settings ADD COLUMN sso_primary INTEGER DEFAULT 0")
+        if "animations_enabled" not in {row[1] for row in conn.execute("PRAGMA table_info(app_settings)")}:
+            conn.execute("ALTER TABLE app_settings ADD COLUMN animations_enabled INTEGER DEFAULT 0")
+        if "generation" not in {row[1] for row in conn.execute("PRAGMA table_info(sso_connections)")}:
+            conn.execute("ALTER TABLE sso_connections ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
+        _add_password_change_flag(conn)
+        _add_role_column(conn)
+        _widen_role_checks(conn)
+        _add_lifetime_columns(conn)
+        one_time_password = _seed_first_account(conn)
 
         # Seed default app_settings if not exists
         existing_settings = conn.execute(
@@ -940,6 +1113,10 @@ def init_db(db_path=None):
         _migrate_engine_schema(conn)
 
         conn.commit()
+        if one_time_password:
+            _announce_password(one_time_password)
+        # Last, on the final schema, and before the application starts its workers
+        stored_secrets.encrypt_existing(conn, db_path)
     except Exception:
         conn.rollback()
         raise

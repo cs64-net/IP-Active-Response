@@ -11,7 +11,7 @@ from clients.errors import DeviceError
 from conftest import login
 from database import get_db
 from engine_fakes import FakeFleet, add_device, make_db, query
-from services import lockout, pending_work
+from services import lockout, pending_work, push_orchestrator
 from services.push_orchestrator import PushOrchestrator
 from services.reconciliation_engine import ReconciliationEngine
 from services.rules_engine import RulesEngine
@@ -147,7 +147,7 @@ def test_sweep_leaves_skips_alone_until_the_addresses_change(db, fleet, monkeypa
 
     monkeypatch.setattr(lockout, "CLIENT_READERS", ("cisco_ios",))
     monkeypatch.setitem(
-        __import__("services.reconciliation_engine").reconciliation_engine.CLIENT_REGISTRY,
+        push_orchestrator.CLIENT_REGISTRY,
         "cisco_ios", lambda device: Reader())
     assert ReconciliationEngine(db).run_reconciliation()["corrective_ops"] == 1
     assert skips(db) == []

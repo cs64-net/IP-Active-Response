@@ -73,12 +73,12 @@ def web(env, monkeypatch):
     application = app_module.create_app()
     with get_db(db_path) as conn:
         conn.execute(
-            "INSERT INTO users (username, password_hash) VALUES ('analyst', ?)",
+            "INSERT INTO users (username, password_hash, role) VALUES ('analyst', ?, 'admin')",
             (hash_password(PASSWORD),),
         )
         conn.execute(
-            "INSERT INTO api_keys (name, key_hash, key_prefix, created_by) "
-            "VALUES ('compat', ?, 'placeh...', 'tester')",
+            "INSERT INTO api_keys (name, key_hash, key_prefix, created_by, permissions, expires_at) "
+            "VALUES ('compat', ?, 'placeh...', 'tester', 'view,add_ips,delete_ips', '9999-12-31 00:00:00')",
             (hashlib.sha256(API_KEY.encode()).hexdigest(),),
         )
     auth_routes._login_limiter._attempts.clear()

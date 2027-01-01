@@ -16,7 +16,7 @@ from hypothesis import strategies as st
 from database import get_db, init_db
 from engine_model import temp_db
 from services.device_manager import DeviceManager
-from services.push_orchestrator import CLIENT_REGISTRY
+from services.push_orchestrator import client_factory
 from services.reconciliation_engine import ReconciliationEngine
 from test_client_pfsense import FakeAliases, alias, rules_page
 
@@ -82,7 +82,7 @@ def test_prop_38_the_stored_name_is_the_name_used(kind, given_name, default, lat
 
         set_default(db, later)
 
-        assert used(CLIENT_REGISTRY[kind](stored(db, device_id))) == expected
+        assert used(client_factory(kind, db)(stored(db, device_id))) == expected
 
 
 POOL = [f"10.0.0.{n}/32" for n in range(1, 6)]
@@ -110,7 +110,7 @@ def test_prop_38_pfsense_calls_touch_only_the_stored_alias(name, default, calls)
             group_name=name)["id"]
         set_default(db, default)
         device = stored(db, device_id)
-        client = CLIENT_REGISTRY["pfsense"](device)
+        client = client_factory("pfsense", db)(device)
 
         wanted = set()
         client.add_rules_bulk(["10.0.0.9/32"])

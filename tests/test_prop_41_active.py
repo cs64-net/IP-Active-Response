@@ -40,6 +40,11 @@ step = st.one_of(
 )
 
 
+def quoted(error):
+    """The IPs whose rejection reason an error message quotes."""
+    return set(re.findall(r"rejected ([0-9a-f.:]+/\d+)", error or ""))
+
+
 def views(db, app, ids):
     """Compare every error display with the active failed items."""
     hosts = {r["hostname"]: r["id"]
@@ -83,6 +88,7 @@ def views(db, app, ids):
         for operation in operations:
             assert operation["failed_ips"] or operation["error_message"] is None, operation
             assert operation["failed_ips"] or operation["status"] != "failed", operation
+            assert quoted(operation["error_message"]) <= set(operation["failed_ips"]), operation
         failed_rows = sum(o["status"] == "failed" for o in operations)
         assert summary["failed"] == failed_rows
         assert operation_routes.operation_summary(conn)["failed"] == failed_rows
@@ -99,6 +105,9 @@ def views(db, app, ids):
                if i["operation_id"] == operation_id}
         status = RulesEngine(db).get_operation_status(operation_id)
         for row in status["devices"]:
+            assert quoted(row["error_message"]) <= {
+                i["ip"] for i in items if i["operation_id"] == operation_id
+                and (i["device_id"], i["action"]) == (row["device_id"], row["action"])}, row
             if (row["device_id"], row["action"]) not in own:
                 assert row["error_message"] is None, ("status", row)
                 assert row["status"] != "failed", ("status", row)
@@ -114,11 +123,18 @@ def views(db, app, ids):
                         and i["device_id"] == d) for d in ids), default=0)
         assert not operation["error_message"] or most, ("page", operation)
         assert all(n <= most for n in numbers), ("page", operation)
+        assert quoted(operation["error_message"]) <= {
+            i["ip"] for i in items
+            if i["operation_id"] == operation["operation_id"]}, ("page", operation)
 
 
 # Feature: engine-scale-review, Property 41: Only active failures are shown
 @settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(max_attempts=st.sampled_from((1, 3)), events=st.lists(step, max_size=16))
+# A failed remove is resolved by a new block, then its row is cancelled
+@example(max_attempts=3, events=[
+    ("block", [IPS[0]]), ("unblock", [IPS[0]]), ("reject", 0, [IPS[0]]), ("dispatch", 0),
+    ("dispatch", 1), ("block", [IPS[0]]), ("cancel", 2)])
 # A retrying add is cancelled
 @example(max_attempts=3, events=[
     ("reject", 0, [IPS[0]]), ("block", [IPS[0]]), ("dispatch", 0), ("dispatch", 1),
@@ -127,6 +143,14 @@ def views(db, app, ids):
 @example(max_attempts=1, events=[
     ("reject", 0, list(IPS[:2])), ("block", list(IPS[:2])), ("dispatch", 0),
     ("dismiss", "item", 0)])
+# A later block deletes one failed item, leaving the row's summary counting two
+@example(max_attempts=1, events=[
+    ("block", list(IPS[:2])), ("reject", 0, list(IPS[:2])), ("dispatch", 0),
+    ("block", [IPS[0]]), ("unblock", [IPS[0]]), ("block", [IPS[0]])])
+# The same after a partial push, whose summary starts "Partial: ..."
+@example(max_attempts=1, events=[
+    ("block", list(IPS)), ("reject", 0, list(IPS[:2])), ("dispatch", 0),
+    ("unblock", [IPS[0]]), ("block", [IPS[0]])])
 def test_prop_41_only_active_failures_are_shown(max_attempts, events):
     """**Validates: Requirements 21.6**"""
     with temp_db() as (db, monkeypatch):

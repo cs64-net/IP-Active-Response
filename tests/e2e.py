@@ -13,7 +13,7 @@ import time
 import requests
 
 APP = os.environ["APP"]
-PASSWORD = "e2e-long-password-1"
+PASSWORD = "e2e-long-password-1"  # tests/e2e.ps1 passes it as ADMIN_PASSWORD
 s = requests.Session()
 
 
@@ -29,10 +29,7 @@ def login(password):
 
 
 def setup():
-    print("login default:", login("admin"))
-    r = s.post(f"{APP}/users/change-password", headers={"X-CSRF-Token": csrf()},
-               json={"current_password": "admin", "new_password": PASSWORD})
-    print("change password:", r.status_code, r.json()["success"])
+    print("login:", login(PASSWORD))
     r = s.post(f"{APP}/devices/add-json", headers={"X-CSRF-Token": csrf()},
                json={"device_type": "linux", "hostname": os.environ["SSH_HOST"], "port": 22,
                      "username": "root", "password": "testpass"})

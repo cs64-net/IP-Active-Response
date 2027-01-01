@@ -55,6 +55,24 @@
     .card:hover { transform: none !important; }
 }
 
+/*
+ * Animations are off unless an Admin turns them on (Settings, General). Loading
+ * spinners keep turning. Bootstrap still finishes its modals, tabs and collapses
+ * when there is no transition.
+ */
+html[data-animations="off"] { scroll-behavior: auto; }
+html[data-animations="off"] *:not(.spinner-border, .spinner-grow, .btn-spinner),
+html[data-animations="off"] *:not(.hp-radar)::before,
+html[data-animations="off"] *::after {
+    animation: none !important;
+    transition: none !important;
+}
+html[data-animations="off"] :is(.card, .device-card, .wizard-type-card, .btn-login, .hp-svc):hover {
+    transform: none !important;
+}
+/* These start invisible and rely on their animation to appear. */
+html[data-animations="off"] :is(.welcome-feature, .welcome-cta) { opacity: 1 !important; }
+
 /* Vendor logos on the Add Device tiles: one box size per tile group */
 .vendor-logo { display: flex; align-items: center; justify-content: center; height: 2.5rem; }
 .vendor-logo img { height: 100%; width: 6rem; max-width: 100%; object-fit: contain; }

@@ -193,7 +193,7 @@ class Env:
         self.sql(
             "INSERT INTO managed_devices (hostname, device_type, block_method, status, "
             "web_username, web_password, ssh_username, ssh_password) "
-            "VALUES (?, ?, ?, 'online', 'bench', 'placeholder', 'bench', 'placeholder')",
+            "VALUES (?, ?, ?, 'online', 'bench', '', 'bench', '')",
             [(f"device-{i}.invalid", kind, method) for i, (kind, method) in enumerate(DEVICES[:count])])
 
     def add_blocklist(self, ips, added_by="bench", pushed=True):
@@ -267,7 +267,7 @@ def onboarding(env):
     env.add_blocklist(make_ips(IP_COUNT))
     kind, method = DEVICES[-1]
     env.sql("INSERT INTO managed_devices (hostname, device_type, block_method, status, "
-            "ssh_username, ssh_password) VALUES ('new.invalid', ?, ?, 'online', 'bench', 'placeholder')",
+            "ssh_username, ssh_password) VALUES ('new.invalid', ?, ?, 'online', 'bench', '')",
             [(kind, method)])
     device_id = env.sql("SELECT MAX(id) FROM managed_devices")[0][0]
     return [("request", lambda: env.rules.RulesEngine(env.db_path).onboard_device(device_id)),

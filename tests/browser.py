@@ -9,7 +9,7 @@ import requests
 from playwright.sync_api import expect, sync_playwright
 
 APP = os.environ["APP"]
-PASSWORD = "browser-long-password-1"
+PASSWORD = "browser-long-password-1"  # tests/browser.ps1 passes it as ADMIN_PASSWORD
 
 with sync_playwright() as p:
     page = p.chromium.launch().new_page(viewport={"width": 1400, "height": 900})
@@ -19,13 +19,10 @@ with sync_playwright() as p:
 
     page.goto(f"{APP}/login")
     page.fill("input[name=username]", "admin")
-    page.fill("input[name=password]", "admin")
+    page.fill("input[name=password]", PASSWORD)
     page.press("input[name=password]", "Enter")
     page.wait_for_url(re.compile("devices|dashboard"))
-    page.evaluate("""pw => fetch('/users/change-password', {method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({current_password: 'admin', new_password: pw})})""", PASSWORD)
-    page.wait_for_timeout(1500)
-    page.evaluate("fetch('/welcome-seen', {method: 'POST'})")  # hide the first-login popup
+    page.evaluate("fetch('/welcome-seen', {method: 'POST'})")  # hide any first-login popup
     page.wait_for_timeout(500)
     page.evaluate("""() => fetch('/devices/add-json', {method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({device_type: 'linux', hostname: '10.255.255.1', username: 'root', password: 'x'})})""")
@@ -74,22 +71,23 @@ with sync_playwright() as p:
 
     page.goto(f"{APP}/dashboard")
     page.click("[data-bs-target='#tabHoneypot']")
-    expect(page.locator("#hpbRows")).to_contain_text("203.0.113.77/32")
-    expect(page.locator("#hpbRows")).to_contain_text("browser-pot")
-    assert page.locator("#hpbRows img").count() == 0
+    expect(page.locator("#hpb-list")).to_contain_text("203.0.113.77/32")
+    expect(page.locator("#hpb-list")).to_contain_text("browser-pot")
+    assert page.locator("#hpb-list img").count() == 0
     page.screenshot(path="/out/dashboard.png", full_page=True)
     page.click("[data-bs-target='#tabAlerts']")
-    expect(page.locator("#hpaRows")).to_contain_text("203.0.113.77/32")
-    page.click("#hpaRows .alert-row >> nth=0")
-    expect(page.locator("#hpaRows .detail-grid >> nth=0")).to_contain_text("Source IP")
-    assert page.locator("#hpaRows img").count() == 0
+    expect(page.locator("#hpa-list")).to_contain_text("203.0.113.77/32")
+    page.click("#hpa-list tr[aria-expanded] >> nth=0")
+    expect(page.locator("#hpa-list .detail-grid >> nth=0")).to_contain_text("Source IP")
+    assert page.locator("#hpa-list img").count() == 0
     page.wait_for_timeout(6000)  # the row stays open across a refresh
-    expect(page.locator("#hpaRows .detail-grid >> nth=0")).to_contain_text("Source IP")
+    expect(page.locator("#hpa-list .detail-grid >> nth=0")).to_contain_text("Source IP")
     page.screenshot(path="/out/alerts.png", full_page=True)
-    page.fill("#hpaSearch", "nomatch")
-    expect(page.locator("#hpaRows")).to_contain_text("No alerts")
+    page.fill("#hpa-list input[type=search]", "nomatch")
+    expect(page.locator("#hpa-list")).to_contain_text("No alerts recorded.")
     page.click("[data-bs-target='#tabHoneypot']")
     page.click("[data-unblock]")
-    expect(page.locator("#hpbRows")).to_contain_text("No IPs", timeout=10000)
+    page.click("#uiConfirm .modal-footer .btn-danger")
+    expect(page.locator("#hpb-list")).to_contain_text("No IPs", timeout=10000)
     print("JS errors:", errors)
     print("BROWSER OK" if not errors else "BROWSER FAIL")

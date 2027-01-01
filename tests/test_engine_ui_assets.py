@@ -18,7 +18,9 @@ from database import get_db
 from engine_fakes import add_device
 
 ROOT = Path(__file__).resolve().parent.parent
-PAGES = ["/dashboard", "/devices", "/dns-blocks", "/feeds", "/honeypot", "/operations", "/settings", "/about"]
+PAGES = ["/dashboard", "/devices", "/dns-blocks", "/feeds", "/honeypot", "/operations", "/about",
+         "/settings/general", "/settings/engine", "/settings/security", "/settings/users",
+         "/settings/sso", "/settings/honeypot", "/settings/api", "/settings/api/docs", "/settings/account"]
 CSS_URL = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]*))\s*\)|@import\s+["']([^"']*)["']""")
 
 

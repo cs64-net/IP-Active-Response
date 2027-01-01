@@ -2,7 +2,7 @@
 {% block title %}Dashboard — IP Active Response{% endblock %}
 
 {% block extra_head %}
-<style>
+<style nonce="{{ csp_nonce() }}">
     .stat-card {
         border: none;
         border-radius: 1rem;
@@ -73,6 +73,7 @@
 
 {% block content %}
 <h1 class="page-title">Dashboard</h1>
+{% include '_token_warnings.html' %}
 <div id="request-summary" class="alert alert-info d-none" role="status"></div>
 <!-- Summary Cards -->
 <div class="row g-3 mb-4">
@@ -86,7 +87,7 @@
         </div>
     </div>
     <div class="col-6 col-lg-3">
-        <a href="{{ url_for('devices.devices_page') }}" class="text-decoration-none">
+        {% if can('devices.devices_page') %}<a href="{{ url_for('devices.devices_page') }}" class="text-decoration-none">{% endif %}
         <div class="card stat-card card-devices text-white">
             <div class="card-body py-3">
                 <div class="text-white-50 small fw-semibold mb-1">Total Devices</div>
@@ -94,7 +95,7 @@
             </div>
             <i class="bi bi-hdd-network stat-icon"></i>
         </div>
-        </a>
+        {% if can('devices.devices_page') %}</a>{% endif %}
     </div>
     <div class="col-6 col-lg-3">
         <div class="card stat-card card-online text-white">
@@ -218,22 +219,28 @@
     <div class="col-12">
         <div class="d-flex flex-wrap align-items-center gap-2">
             <span class="auto-refresh-indicator me-1"><i class="bi bi-arrow-repeat me-1"></i>Auto-refresh: 5s</span>
-            <button type="button" class="btn btn-sm btn-outline-secondary" onclick="location.reload()">
+            <button type="button" class="btn btn-sm btn-outline-secondary" data-reload>
                 <i class="bi bi-arrow-clockwise me-1"></i>Refresh Page
             </button>
+            {% if can('settings.refresh_all') %}
             <button type="button" class="btn btn-sm btn-outline-primary" id="refresh-all-btn">
                 <i class="bi bi-arrow-repeat me-1"></i>Refresh All Devices
             </button>
+            {% endif %}
+            {% if can('dashboard.clear_stats') %}
             <button type="button" class="btn btn-sm btn-outline-warning" id="clear-stats-btn">
                 <i class="bi bi-eraser me-1"></i>Clear Stats
             </button>
             <span id="clear-stats-result" class="small"></span>
+            {% endif %}
+            {% if can('settings.refresh_all') %}
             <span id="refresh-confirm" class="d-none">
                 <span class="text-warning small me-1">Health check + sync all devices?</span>
                 <button class="btn btn-sm btn-success" id="refresh-yes-btn">Yes</button>
                 <button class="btn btn-sm btn-secondary ms-1" id="refresh-no-btn">No</button>
             </span>
             <span id="refresh-result" class="small"></span>
+            {% endif %}
         </div>
     </div>
 </div>
@@ -288,9 +295,11 @@
         <div class="card blocklist-card">
             <div class="card-header d-flex justify-content-between align-items-center py-3">
                 <h5 class="mb-0 fw-semibold"><i class="bi bi-hdd-stack me-2"></i>Device Status</h5>
+                {% if can('devices.devices_page') %}
                 <a href="{{ url_for('devices.devices_page') }}" class="btn btn-sm btn-outline-primary">
                     <i class="bi bi-gear me-1"></i>Manage Devices
                 </a>
+                {% endif %}
             </div>
             <div class="card-body" id="device-panel">
             </div>
@@ -300,7 +309,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function() {
     var POLL_INTERVAL = 5000;
     var firstPage = {{ data | tojson }};
@@ -524,9 +533,11 @@
         ].forEach(function(state) {
             box.append(node('span', 'badge rounded-pill ' + state[2], state[0] + ': ' + state[1]));
         });
+        {% if can('devices.devices_page') %}
         var link = node('a', 'ms-auto', 'View all ' + data.total_devices + ' devices');
         link.href = "{{ url_for('devices.devices_page') }}#deviceStatusPanel";
         box.append(link);
+        {% endif %}
         return box;
     }
 
@@ -543,9 +554,11 @@
         var panel = document.getElementById('device-panel');
         if (!data.devices.length) {
             var empty = node('p', 'text-muted text-center mb-0 py-4', 'No devices registered. ');
+            {% if can('devices.devices_page') %}
             var add = node('a', '', 'Add a device');
             add.href = "{{ url_for('devices.devices_page') }}";
             empty.append(add);
+            {% endif %}
             panel.replaceChildren(empty);
             return;
         }

@@ -2,7 +2,7 @@
 {% block title %}Operations Log — IP Active Response{% endblock %}
 
 {% block extra_head %}
-<style>
+<style nonce="{{ csp_nonce() }}">
     .ops-card {
         border-radius: 1rem;
         border: 1px solid rgba(255,255,255,0.06);
@@ -58,8 +58,12 @@
         <h5 class="mb-0"><i class="bi bi-journal-text me-2"></i>Operations Log</h5>
         <div class="d-flex align-items-center gap-3">
             <span class="auto-refresh-indicator"><i class="bi bi-arrow-repeat me-1"></i>Auto-refresh: 5s</span>
+            {% if can('operations.dismiss_failures') %}
             <button class="btn btn-sm btn-outline-secondary" id="dismiss-all-btn"><i class="bi bi-x-lg me-1"></i>Dismiss All Failed</button>
+            {% endif %}
+            {% if can('operations.cancel_all_operations') %}
             <button class="btn btn-sm btn-outline-danger" id="cancel-all-btn"><i class="bi bi-stop-circle me-1"></i>Cancel All</button>
+            {% endif %}
             <button class="btn btn-sm btn-outline-primary" id="refresh-ops-btn"><i class="bi bi-arrow-clockwise me-1"></i>Refresh</button>
         </div>
     </div>
@@ -99,7 +103,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function() {
     var REFRESH_INTERVAL = 5000;
     var STATUSES = {
@@ -108,6 +112,14 @@
         completed: {label: 'Completed', colour: 'success', icon: 'bi-check-circle'},
         failed: {label: 'Failed', colour: 'danger', icon: 'bi-x-circle'},
         cancelled: {label: 'Cancelled', colour: 'secondary', icon: 'bi-stop-circle'}
+    };
+
+    // The actions this Role may use; the others are not drawn
+    var CAN = {
+        retry: {{ can('operations.retry_failures')|tojson }},
+        dismiss: {{ can('operations.dismiss_failures')|tojson }},
+        cancelRow: {{ can('operations.cancel_operation')|tojson }},
+        cancelGroup: {{ can('operations.cancel_operation_group')|tojson }}
     };
 
     var detail = null;  // the open drill-down list
@@ -168,8 +180,8 @@
 
     function itemButtons(cell, deviceId, ip, action) {
         var body = {scope: 'item', device_id: deviceId, ip: ip, action: action};
-        cell.append(retryButton('', 'Retry this IP on this device', body),
-                    dismissButton('', 'Dismiss this failure', body));
+        if (CAN.retry) cell.append(retryButton('', 'Retry this IP on this device', body));
+        if (CAN.dismiss) cell.append(dismissButton('', 'Dismiss this failure', body));
     }
 
     function statusBadge(status) {
@@ -229,13 +241,14 @@
                     if (!item.note) return '';
                     return (item.action === 'remove' ? 'Manual route left in place: '
                         : 'Already blocked by a manual route: ') + item.note;
-                }},
+                }}
+            ].concat(CAN.retry || CAN.dismiss ? [
                 {label: 'Actions', render: function(item) {
                     var cell = node('div');
                     if (item.category === 'failed') itemButtons(cell, item.device_id, item.ip, item.action);
                     return cell;
                 }}
-            ]
+            ] : [])
         });
     }
 
@@ -252,24 +265,27 @@
                 {label: 'Status', render: function(row) { return statusBadge(row.status); }},
                 {label: 'Attempts', render: function(row) { return row.attempt_count || 0; }},
                 {label: 'Created', className: 'small text-muted', render: function(row) { return row.created_at || '\u2014'; }},
-                {label: 'Error', className: 'error-text text-danger', render: function(row) { return row.error_message || ''; }},
+                {label: 'Error', className: 'error-text text-danger', render: function(row) { return row.error_message || ''; }}
+            ].concat(CAN.retry || CAN.dismiss || CAN.cancelRow ? [
                 {label: 'Actions', render: function(row) {
                     var cell = node('div');
-                    if (row.cancellable) {
+                    if (CAN.cancelRow && row.cancellable) {
                         cell.append(cancelButton('/api/operations/' + row.id + '/cancel', 'Cancel this row'));
                     }
-                    if (row.failed_count) {
+                    if (CAN.retry && row.failed_count) {
                         cell.append(
                             retryButton('Operation', 'Retry the failures of this operation',
                                 {scope: 'operation', operation_id: row.operation_id}),
                             retryButton('Device', 'Retry all failures of this device',
-                                {scope: 'device', device_id: row.device_id}),
-                            dismissButton('Dismiss', 'Dismiss the failures of this operation',
-                                {scope: 'operation', operation_id: row.operation_id}));
+                                {scope: 'device', device_id: row.device_id}));
+                    }
+                    if (CAN.dismiss && row.failed_count) {
+                        cell.append(dismissButton('Dismiss', 'Dismiss the failures of this operation',
+                            {scope: 'operation', operation_id: row.operation_id}));
                     }
                     return cell;
                 }}
-            ]
+            ] : [])
         });
     }
 
@@ -343,14 +359,14 @@
         var id = op.operation_id;
         cell.append(button('light', 'bi-list-ul', '', 'Show devices', 'rows ' + id,
             function() { openRows(id); }));
-        if (op.cancellable) {
+        if (CAN.cancelGroup && op.cancellable) {
             cell.append(cancelButton('/api/operations/group/' + encodeURIComponent(id) + '/cancel',
                 'Cancel this operation'));
         }
         if (op.counts.failed || op.devices.failed) {
             var body = {scope: 'operation', operation_id: id};
-            cell.append(retryButton('Operation', 'Retry the failures of this operation', body),
-                        dismissButton('Dismiss', 'Dismiss the failures of this operation', body));
+            if (CAN.retry) cell.append(retryButton('Operation', 'Retry the failures of this operation', body));
+            if (CAN.dismiss) cell.append(dismissButton('Dismiss', 'Dismiss the failures of this operation', body));
         }
         return cell;
     }
@@ -397,6 +413,7 @@
             });
     }
 
+    {% if can('operations.dismiss_failures') %}
     document.getElementById('dismiss-all-btn').addEventListener('click', function() {
         var btn = this;
         ui.confirm('Dismiss all failed and resolved entries? Failed removals are still retried.').then(function(ok) {
@@ -404,7 +421,9 @@
             post(btn, '/api/failures/dismiss', {scope: 'all'}, 'Dismiss failed.');
         });
     });
+    {% endif %}
 
+    {% if can('operations.cancel_all_operations') %}
     document.getElementById('cancel-all-btn').addEventListener('click', function() {
         var btn = this;
         ui.confirm('Cancel all pending and in-progress operations?').then(function(ok) {
@@ -412,6 +431,7 @@
             post(btn, '/api/operations/cancel-all', null, 'Cancel failed.');
         });
     });
+    {% endif %}
 
     document.getElementById('refresh-ops-btn').addEventListener('click', function() { fetchOps(); });
 

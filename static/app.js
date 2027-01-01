@@ -94,6 +94,11 @@
         });
     }
 
+    // data-reload on a button: reload the page.
+    document.addEventListener('click', function (event) {
+        if (event.target.closest('[data-reload]')) window.location.reload();
+    });
+
     // ── data-confirm on forms and submit buttons ────────────────────────
     var approved = new WeakSet();
 
@@ -777,6 +782,7 @@
 
     // Used on first load and tab show only. Polls must not call it.
     function enter(node, delay) {
+        if (document.documentElement.getAttribute('data-animations') !== 'on') return;
         // A hidden or fixed block would animate later, or lose its own transform.
         if (!node.getClientRects().length || getComputedStyle(node).position === 'fixed') return;
         function done(event) {

@@ -56,6 +56,67 @@ def normalize_server_url(value: str, browser_url: str) -> str:
     return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
 
 
+def is_localhost(host: str) -> bool:
+    """Whether *host* (without port or brackets) names this machine."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def normalize_public_url(value: str) -> str:
+    """Return a Public_URL as ``scheme://host[:port]``, or "" for a blank value.
+
+    Raises:
+        ValueError: If the value is not a plain http(s) address.
+    """
+    text = (value or "").strip()
+    if not text:
+        return ""
+    error = ValueError("Enter an address such as https://blocker.example.com, without a path.")
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+        host = parts.hostname or ""
+        if ":" in host:
+            if "%" in host:
+                raise error
+            host = f"[{ipaddress.IPv6Address(host)}]"
+        elif not _HOSTNAME.fullmatch(host):
+            raise error
+    except ValueError:
+        raise error from None
+    if parts.scheme not in ("http", "https") or parts.path not in ("", "/") or "?" in text \
+            or "#" in text or "@" in parts.netloc or port == 0:
+        raise error
+    if port == {"http": 80, "https": 443}[parts.scheme]:
+        port = None
+    return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
+
+
+def same_address(url: str, netloc: str) -> bool:
+    """Whether *netloc* (a Host header) is the host and port of *url*."""
+    parts = urlsplit(url)
+    default = ":443" if parts.scheme == "https" else ":80"
+    # A browser on plain HTTP leaves out port 80, a proxy may spell out 443
+    ports = (default, ":80")
+    def bare(text):
+        text = text.lower()
+        for port in ports:
+            text = text.removesuffix(port)
+        return text
+    return bool(parts.netloc) and bare(parts.netloc) == bare(netloc)
+
+
+def public_url(db_path: str = None) -> str:
+    """The Public_URL that Users reach the Application at, or an empty string."""
+    with get_db(db_path or Config.DATABASE_PATH) as conn:
+        row = conn.execute("SELECT public_url FROM app_settings WHERE id = 1").fetchone()
+    return (row["public_url"] or "") if row else ""
+
+
 def configured_server_url() -> str:
     """The central setting, or an empty string."""
     with get_db(Config.DATABASE_PATH) as conn:

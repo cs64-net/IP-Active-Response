@@ -7,13 +7,13 @@
     </div>
 </div>
 
-<style>
+<style nonce="{{ csp_nonce() }}">
     #hpa-list .detail-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:.75rem; }
     #hpa-list .detail-item { background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.06); border-radius:.5rem; padding:.5rem .75rem; }
     #hpa-list .detail-label { font-size:.7rem; text-transform:uppercase; opacity:.5; }
     #hpa-list .detail-value { font-size:.85rem; word-break:break-all; }
 </style>
-<script>
+<script nonce="{{ csp_nonce() }}">
 {% include '_alert_detail.js' %}
 
 (function() {

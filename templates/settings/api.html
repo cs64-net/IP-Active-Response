@@ -1,0 +1,197 @@
+{% extends "settings/_layout.html" %}
+
+{% block section %}
+{% include "settings/_api_tabs.html" %}
+<!-- API Settings -->
+<div class="card settings-card mb-4">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <h5 class="mb-0"><i class="bi bi-key me-2"></i>API Settings</h5>
+        <button class="btn btn-sm btn-success" id="create-api-key-btn">
+            <i class="bi bi-plus-circle me-1"></i>Generate Key
+        </button>
+    </div>
+    <div class="card-body">
+        <!-- Key creation form (hidden by default) -->
+        <div id="api-key-form" style="display:none" class="mb-3">
+            <div class="row g-2 align-items-end">
+                <div class="col-sm-5">
+                    <label class="form-label small fw-semibold">Key Name</label>
+                    <input type="text" class="form-control form-control-sm" id="api-key-name" placeholder="e.g. SIEM Integration">
+                </div>
+                <div class="col-sm-3">
+                    <label class="form-label small fw-semibold" for="api-key-lifetime">Lifetime (days)</label>
+                    <input type="number" class="form-control form-control-sm" id="api-key-lifetime" value="30" min="1" max="365" step="1">
+                </div>
+                <fieldset class="col-12">
+                    <legend class="form-label small fw-semibold mb-1">Permissions (at least one)</legend>
+                    {% for value, label, help in [
+                        ('view', 'View', 'Read the blocklist, lists, operation status and honeypot data'),
+                        ('add_ips', 'Add_IPs', 'Block IP addresses'),
+                        ('delete_ips', 'Delete_IPs', 'Unblock IP addresses'),
+                        ('add_lists', 'Add_Lists', 'Create blocklist feeds and DNS block entries'),
+                        ('add_honeypots', 'Add_Honeypots', 'Register honeypots')] %}
+                    <div class="form-check">
+                        <input class="form-check-input api-key-permission" type="checkbox" value="{{ value }}" id="api-key-permission-{{ value }}">
+                        <label class="form-check-label small" for="api-key-permission-{{ value }}"><code>{{ label }}</code> {{ help }}</label>
+                    </div>
+                    {% endfor %}
+                </fieldset>
+                <div class="col-sm-auto">
+                    <button class="btn btn-sm btn-primary" id="api-key-save-btn"><i class="bi bi-check-lg me-1"></i>Create</button>
+                    <button class="btn btn-sm btn-secondary ms-1" id="api-key-cancel-btn">Cancel</button>
+                </div>
+            </div>
+        </div>
+        <!-- Newly created key display -->
+        <div id="api-key-reveal" style="display:none" class="alert alert-warning mb-3">
+            <i class="bi bi-exclamation-triangle me-1"></i>Copy this key now — it won't be shown again:
+            <div class="mt-2">
+                <code id="api-key-value" class="user-select-all" style="font-size:0.9rem;word-break:break-all"></code>
+                <button class="btn btn-sm btn-outline-dark ms-2" id="api-key-copy-btn"><i class="bi bi-clipboard me-1"></i>Copy</button>
+            </div>
+        </div>
+        <div id="api-key-result" class="small mb-2"></div>
+        <!-- Existing keys table -->
+        <div class="table-responsive">
+            <table class="table table-hover mb-0">
+                <thead>
+                    <tr><th>Name</th><th>Key</th><th>Permissions</th><th>Expires</th><th>Created By</th><th>Created</th><th>Last Used</th><th>Actions</th></tr>
+                </thead>
+                <tbody id="api-keys-tbody">
+                    <tr><td colspan="8" class="text-center text-muted py-3"><span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+{% block extra_scripts %}
+{{ super() }}
+<script nonce="{{ csp_nonce() }}">
+(function() {
+    // === API Key Management ===
+    function timeLeft(seconds) {
+        var days = Math.floor(seconds / 86400);
+        var hours = Math.floor(seconds % 86400 / 3600);
+        if (days) return days + ' d ' + hours + ' h left';
+        if (hours) return hours + ' h left';
+        return Math.ceil(seconds / 60) + ' min left';
+    }
+
+    function expiryCell(k) {
+        var html = '<div>' + esc((k.expires_at || '—').slice(0, 16)) + (k.expires_at ? ' UTC' : '') + '</div>';
+        if (k.expired) return html + '<span class="badge bg-danger">Expired</span>';
+        html += '<div class="text-muted">' + timeLeft(k.remaining_seconds) + '</div>';
+        if (k.expiring_soon) html += '<span class="badge bg-warning text-dark">Expiring soon</span>';
+        return html;
+    }
+
+    function loadApiKeys() {
+        fetch('/api/v1/keys')
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            var tbody = document.getElementById('api-keys-tbody');
+            if (!data.keys || data.keys.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-3">No API keys. Click "Generate Key" to create one.</td></tr>';
+                return;
+            }
+            var html = '';
+            data.keys.forEach(function(k) {
+                html += '<tr>' +
+                    '<td class="fw-semibold">' + esc(k.name) + '</td>' +
+                    '<td><code>' + esc(k.key_prefix) + '</code></td>' +
+                    '<td class="small">' + esc(k.permissions.join(', ')) + '</td>' +
+                    '<td class="small">' + expiryCell(k) + '</td>' +
+                    '<td>' + esc(k.created_by) + '</td>' +
+                    '<td class="small text-muted">' + (k.created_at || '—') + '</td>' +
+                    '<td class="small text-muted">' + (k.last_used_at || 'Never') + '</td>' +
+                    '<td><button class="btn btn-sm btn-outline-danger delete-api-key-btn" data-id="' + k.id + '"><i class="bi bi-trash"></i></button></td>' +
+                    '</tr>';
+            });
+            tbody.innerHTML = html;
+
+            tbody.querySelectorAll('.delete-api-key-btn').forEach(function(btn) {
+                btn.addEventListener('click', function() {
+                    var keyId = this.getAttribute('data-id');
+                    ui.confirm('Delete this API key? Any integrations using it will stop working.').then(function(ok) {
+                        if (!ok) return;
+                        fetch('/api/v1/keys/' + keyId, { method: 'DELETE' })
+                        .then(function(r) { return r.json(); })
+                        .then(function(data) {
+                            if (data.success) loadApiKeys();
+                            else ui.toast(data.message, {type: 'error'});
+                        });
+                    });
+                });
+            });
+        })
+        .catch(function() {
+            document.getElementById('api-keys-tbody').innerHTML = '<tr><td colspan="8" class="text-center text-danger py-3">Failed to load API keys.</td></tr>';
+        });
+    }
+    loadApiKeys();
+
+    document.getElementById('create-api-key-btn').addEventListener('click', function() {
+        document.getElementById('api-key-form').style.display = '';
+        document.getElementById('api-key-lifetime').value = '30';
+        document.querySelectorAll('.api-key-permission').forEach(function(box) { box.checked = false; });
+        document.getElementById('api-key-name').focus();
+        this.style.display = 'none';
+    });
+
+    document.getElementById('api-key-cancel-btn').addEventListener('click', function() {
+        document.getElementById('api-key-form').style.display = 'none';
+        document.getElementById('create-api-key-btn').style.display = '';
+    });
+
+    document.getElementById('api-key-save-btn').addEventListener('click', function() {
+        var name = document.getElementById('api-key-name').value.trim();
+        var resultDiv = document.getElementById('api-key-result');
+        if (!name) { resultDiv.innerHTML = '<span class="text-danger">Key name is required.</span>'; return; }
+        var permissions = Array.prototype.map.call(
+            document.querySelectorAll('.api-key-permission:checked'), function(box) { return box.value; });
+        if (!permissions.length) { resultDiv.innerHTML = '<span class="text-danger">Select at least one permission.</span>'; return; }
+        var days = Number(document.getElementById('api-key-lifetime').value);
+        if (!Number.isInteger(days) || days < 1 || days > 365) { resultDiv.innerHTML = '<span class="text-danger">Lifetime must be a whole number of days from 1 to 365.</span>'; return; }
+
+        this.disabled = true;
+        var btn = this;
+
+        fetch('/api/v1/keys', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({name: name, permissions: permissions, lifetime_days: days})
+        })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            btn.disabled = false;
+            if (data.success) {
+                document.getElementById('api-key-value').textContent = data.key;
+                document.getElementById('api-key-reveal').style.display = '';
+                document.getElementById('api-key-form').style.display = 'none';
+                document.getElementById('api-key-name').value = '';
+                document.getElementById('create-api-key-btn').style.display = '';
+                resultDiv.innerHTML = '';
+                loadApiKeys();
+            } else {
+                resultDiv.innerHTML = '<span class="text-danger">' + esc(data.message) + '</span>';
+            }
+        })
+        .catch(function() {
+            btn.disabled = false;
+            resultDiv.innerHTML = '<span class="text-danger">Request failed.</span>';
+        });
+    });
+
+    document.getElementById('api-key-copy-btn').addEventListener('click', function() {
+        var keyText = document.getElementById('api-key-value').textContent;
+        navigator.clipboard.writeText(keyText).then(function() {
+            document.getElementById('api-key-copy-btn').innerHTML = '<i class="bi bi-check me-1"></i>Copied';
+            setTimeout(function() {
+                document.getElementById('api-key-copy-btn').innerHTML = '<i class="bi bi-clipboard me-1"></i>Copy';
+            }, 2000);
+        });
+    });
+})();
+</script>
+{% endblock %}

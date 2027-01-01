@@ -148,3 +148,14 @@ def test_dns_preview_counts_addresses_or_gives_the_reason(user, dig):
     bad = user.post("/dns-blocks/preview", data={**form, "dns_server": "resolver"})
     assert bad.status_code == 400
     assert snapshot() == before
+
+
+@pytest.mark.parametrize("path, data", [
+    ("/feeds/preview", {}),
+    ("/feeds/add", {"name": "leaky", "refresh_interval": "3600"}),
+])
+def test_feed_errors_do_not_show_the_url_credentials(user, web, path, data):
+    url = "http://user:Zq9userpass@feeds.invalid/Zq9path.txt?key=Zq9query"
+    page = user.post(path, data={**data, "url": url}, follow_redirects=True).get_data(as_text=True)
+    assert "404" in page and "feeds.invalid" in page
+    assert not any(part in page for part in ("Zq9userpass", "Zq9path", "Zq9query"))

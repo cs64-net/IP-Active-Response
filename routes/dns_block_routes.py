@@ -40,6 +40,21 @@ def _get_dns_block_scheduler() -> Optional[DNSBlockScheduler]:
     return _dns_block_scheduler
 
 
+def create_and_schedule_entry(domain: str, dns_server: str, refresh_interval: int,
+                              stale_cleanup: bool, enabled: bool,
+                              user: str = None) -> dict:
+    """Create a DNS block entry and schedule it. Used by the form and the external API.
+
+    Raises ValueError on invalid input.
+    """
+    entry = _get_dns_block_manager().create_entry(
+        domain, dns_server, refresh_interval, stale_cleanup, enabled, user=user)
+    scheduler = _get_dns_block_scheduler()
+    if scheduler and enabled:
+        scheduler.schedule_entry(entry["id"], refresh_interval)
+    return entry
+
+
 @dns_block_bp.route("/dns-blocks")
 @login_required
 def index():
@@ -109,15 +124,10 @@ def add_entry():
     if refresh_unit == "minutes":
         refresh_interval = refresh_interval * 60
 
-    manager = _get_dns_block_manager()
     try:
-        entry = manager.create_entry(domain, dns_server, refresh_interval, stale_cleanup, enabled)
+        entry = create_and_schedule_entry(domain, dns_server, refresh_interval,
+                                          stale_cleanup, enabled)
         ip_count = entry.get("last_refresh_ip_count", 0)
-
-        # Schedule if enabled
-        scheduler = _get_dns_block_scheduler()
-        if scheduler and enabled:
-            scheduler.schedule_entry(entry["id"], refresh_interval)
 
         flash(f"DNS block entry '{domain}' created with {ip_count} IPs resolved.")
     except ValueError as e:

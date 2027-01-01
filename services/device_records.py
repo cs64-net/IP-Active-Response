@@ -10,6 +10,7 @@ writes share the caller's transaction. IPs are stored and matched in
 """
 
 import json
+import re
 
 from services import clock
 from services.ip_validation import canonical_ip
@@ -325,6 +326,24 @@ def push_columns(alias) -> str:
     """
     return (f"{shown_status(alias)} AS status, CASE WHEN {_hidden(alias)} "
             f"THEN NULL ELSE {alias}.error_message END AS error_message")
+
+
+def current_error(stored, reasons, hidden=False):
+    """The error of a queue row or operation, true to its active failed items.
+
+    *reasons* are the messages of the active items. A stored "N IPs failed"
+    summary is rebuilt when it counts or quotes an IP that is no longer failing,
+    for example one whose item a later block or unblock deleted. Any other stored
+    text is rebuilt only when *hidden* says some items are resolved or dismissed.
+    """
+    if not reasons:
+        return None
+    # search, not match: a partial result starts "Partial: ..."
+    counted = re.search(r"(\d+) IPs failed", stored or "")
+    if not hidden and (not counted or (int(counted[1]) == len(reasons)
+                                       and any(r and stored.endswith(r) for r in reasons))):
+        return stored
+    return f"{len(reasons)} IPs failed" + (f": {reasons[0]}" if reasons[0] else "")
 
 
 def delete_failures(conn, device_id, action=None, ips=None, kinds=None):

@@ -389,18 +389,22 @@ def _operations_page():
                   AND (resolved_at IS NOT NULL OR dismissed_at IS NOT NULL)
                   AND operation_id IN ({",".join("?" * len(ids))})""", ids)}
         errors = {}  # operation -> device -> reasons of the items still failing
-        if hidden:
-            for key, item in _operation_items(conn, list(hidden)).items():
-                if item["error_message"]:
-                    errors.setdefault(key[0], {}).setdefault(key[1], []).append(
-                        item["error_message"])
+        failing = [o["operation_id"] for o in page["items"] if o["error_message"]]
+        if failing:
+            for f in conn.execute(
+                f"""SELECT operation_id, device_id, message FROM failed_items
+                    WHERE kind <> 'cancelled' AND resolved_at IS NULL
+                      AND dismissed_at IS NULL
+                      AND operation_id IN ({",".join("?" * len(failing))})
+                    ORDER BY device_id, ip""", failing):
+                errors.setdefault(f[0], {}).setdefault(f[1], []).append(f[2])
     for operation in page["items"]:
-        if operation["error_message"] and operation["operation_id"] in hidden:
-            # The stored summary also counts resolved and dismissed IPs
+        if operation["error_message"]:
             worst = max(errors.get(operation["operation_id"], {}).values(),
-                        key=len, default=None)
-            operation["error_message"] = worst and (
-                f"{len(worst)} IPs failed: {worst[0]}"[:_AUDIT_TEXT])
+                        key=len, default=[])
+            error = device_records.current_error(
+                operation["error_message"], worst, operation["operation_id"] in hidden)
+            operation["error_message"] = error and error[:_AUDIT_TEXT]
         total = found[operation["operation_id"]]
         ips, names = total["ips"], total["names"]
         operation["device"] = min(names) if operation["device_count"] == 1 and names else None
@@ -536,7 +540,7 @@ def load_operations(conn, status_filter=None, operation_id=None):
         f"""SELECT oq.id, oq.operation_id, oq.device_id, oq.action,
                    oq.ip_addresses, oq.status, oq.attempt_count,
                    oq.error_message, oq.created_at, oq.started_at,
-                   oq.completed_at, oq.ip_notes,
+                   oq.completed_at, oq.ip_notes, oq.failure_kind,
                    oq.id IN (SELECT id FROM operation_queue
                              WHERE {op_queue.UNFINISHED}) AS unfinished,
                    COALESCE(NULLIF(md.friendly_name, ''), md.hostname) AS device_hostname
@@ -583,16 +587,18 @@ def load_operations(conn, status_filter=None, operation_id=None):
         key = (row["operation_id"], row["device_id"], row["action"])
         failed_ips = _failed_of(failed, row, ips)
         status, error = row["status"], row["error_message"]
-        if not failed_ips and status != "cancelled":
+        # A row cancelled for being offline keeps that reason; no other old error does
+        offline = status == "cancelled" and row["failure_kind"] == "offline"
+        if not failed_ips and not offline:
             if status == "failed":
                 if not row["unfinished"]:
                     continue  # nothing about this row is a current problem
                 status = "pending"  # it is still retried
             error = None
-        elif failed_ips and _failed_of(hidden, row, ips):
-            # The stored summary also counts resolved and dismissed IPs
-            reason = failed[key].get(canonical_ip(failed_ips[0]))
-            error = f"{len(failed_ips)} IPs failed" + (f": {reason}" if reason else "")
+        elif failed_ips:
+            error = device_records.current_error(
+                error, [failed[key][canonical_ip(ip)] for ip in failed_ips],
+                bool(_failed_of(hidden, row, ips)))
 
         if status in summary:
             summary[status] += 1

@@ -1,0 +1,98 @@
+{# Extend or regenerate a honeypot token (Requirements 8.5, 8.6) #}
+<div class="modal fade" id="tokenModal" tabindex="-1" aria-labelledby="tokenTitle" aria-hidden="true" data-bs-backdrop="static">
+  <div class="modal-dialog modal-dialog-centered modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="tokenTitle"></h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <form id="tokenForm" novalidate>
+        <div class="modal-body">
+          <p class="small" id="tokenHelp"></p>
+          <label class="form-label small fw-semibold" for="tokenDays">Lifetime (days)</label>
+          <input type="number" class="form-control" id="tokenDays" value="30" min="1" max="365" step="1">
+          <div class="small text-danger mt-2" id="tokenError" role="alert"></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="tokenSubmit"></button>
+        </div>
+      </form>
+      <div id="tokenResult" class="d-none">
+        <div class="modal-body">
+          <p class="small mb-1">New token. It is shown only now.</p>
+          <pre class="hp-code" id="tokenValue"></pre>
+          <button type="button" class="btn btn-sm btn-outline-secondary" data-token-copy="tokenValue"><i class="bi bi-clipboard me-1"></i>Copy</button>
+          <p class="small mb-1 mt-3">The honeypot cannot report until it has the new token. Run this on a host set up with the install command or files:</p>
+          <pre class="hp-code" id="tokenCommand"></pre>
+          <button type="button" class="btn btn-sm btn-outline-secondary" data-token-copy="tokenCommand"><i class="bi bi-clipboard me-1"></i>Copy</button>
+          <p class="small mb-1 mt-3">For Docker, run this in the folder that holds <code>docker-compose.yml</code>:</p>
+          <pre class="hp-code" id="tokenDocker"></pre>
+          <button type="button" class="btn btn-sm btn-outline-secondary" data-token-copy="tokenDocker"><i class="bi bi-clipboard me-1"></i>Copy</button>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-primary" data-bs-dismiss="modal">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script nonce="{{ csp_nonce() }}">
+(function() {
+    var $ = function(id) { return document.getElementById(id); };
+    var modalEl = $('tokenModal');
+    var current = null, changed = false;
+
+    document.addEventListener('click', function(event) {
+        var copy = event.target.closest('[data-token-copy]');
+        if (copy) { copyText(copy.dataset.tokenCopy, copy); return; }  // copyText: the wizard's
+        var button = event.target.closest('[data-token-action]');
+        if (!button) return;
+        current = button.dataset;
+        var extend = current.tokenAction === 'extend';
+        $('tokenTitle').textContent = (extend ? 'Extend the token of ' : 'Regenerate the token of ') + current.name;
+        $('tokenHelp').textContent = extend
+            ? 'The token stays the same and expires this many days from now. The honeypot needs no change.'
+            : 'The current token stops working at once. You then update the honeypot with the new one.';
+        $('tokenSubmit').textContent = extend ? 'Extend' : 'Regenerate';
+        $('tokenDays').value = '30';
+        $('tokenError').textContent = '';
+        bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    });
+
+    $('tokenForm').addEventListener('submit', function(event) {
+        event.preventDefault();
+        var days = Number($('tokenDays').value);
+        if (!Number.isInteger(days) || days < 1 || days > 365) {
+            $('tokenError').textContent = 'Lifetime must be a whole number of days from 1 to 365.';
+            return;
+        }
+        $('tokenSubmit').disabled = true;
+        fetch(current.url, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({lifetime_days: days})
+        })
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                if (!data.success) { $('tokenError').textContent = data.message; return; }
+                changed = true;
+                if (!data.token) { bootstrap.Modal.getInstance(modalEl).hide(); return; }
+                var sed = "sed -i 's/\\(\"X-Honeypot-Token\": *\"\\)[^\"]*/\\1" + data.token + "/' ";
+                $('tokenValue').textContent = data.token;
+                $('tokenCommand').textContent = 'sudo ' + sed + '/etc/opencanaryd/opencanary.conf && sudo systemctl restart opencanary';
+                $('tokenDocker').textContent = sed + 'opencanary.conf && docker compose restart';
+                $('tokenForm').classList.add('d-none');
+                $('tokenResult').classList.remove('d-none');
+            })
+            .catch(function() { $('tokenError').textContent = 'Request failed. Reload the page and try again.'; })
+            .finally(function() { $('tokenSubmit').disabled = false; });
+    });
+
+    // Show the new expiry, and drop the token from the page
+    modalEl.addEventListener('hidden.bs.modal', function() {
+        if (changed) window.location.reload();
+    });
+})();
+</script>

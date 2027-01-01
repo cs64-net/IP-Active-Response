@@ -108,6 +108,6 @@ def test_edit_validates_only_a_changed_name(web):
 
 def test_pages_offer_the_default(web):
     set_default(web, "RANGE_BLOCK")
-    assert 'value="RANGE_BLOCK"' in web.get("/settings").get_data(as_text=True)
+    assert 'value="RANGE_BLOCK"' in web.get("/settings/general").get_data(as_text=True)
     page = web.get("/devices").get_data(as_text=True)
     assert 'placeholder="RANGE_BLOCK"' in page

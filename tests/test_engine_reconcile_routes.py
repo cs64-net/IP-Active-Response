@@ -5,6 +5,7 @@ import json
 import pytest
 
 from config import Config
+from engine_fakes import set_web_password
 from database import get_db, init_db
 from services.ip_validation import canonical_ip
 from services.reconciliation_engine import ReconciliationEngine
@@ -24,12 +25,13 @@ def db_path(tmp_path, monkeypatch):
 
 def add_device(db_path, device_type):
     with get_db(db_path) as conn:
-        return conn.execute(
+        device_id = conn.execute(
             "INSERT INTO managed_devices (hostname, device_type, block_method, status, "
-            "ssh_username, web_username, web_password) "
-            "VALUES ('device.test', ?, 'null_route', 'online', 'root', 'admin', 'placeholder')",
+            "ssh_username) VALUES ('device.test', ?, 'null_route', 'online', 'root')",
             (device_type,),
         ).lastrowid
+    set_web_password(db_path, "placeholder", device_id)
+    return device_id
 
 
 def block(db_path, *ips):

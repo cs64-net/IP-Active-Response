@@ -4,8 +4,13 @@ Every setting here is a whole number stored in the ``app_settings`` column of th
 same name.
 """
 
+import logging
 import re
 from typing import NamedTuple
+
+from database import get_db
+
+logger = logging.getLogger(__name__)
 
 
 class Setting(NamedTuple):
@@ -84,6 +89,17 @@ def read_setting(conn, name: str) -> int:
         raise KeyError(name)
     row = conn.execute(f"SELECT {name} FROM app_settings WHERE id = 1").fetchone()
     return clamp(name, row[0] if row else None)
+
+
+def animations_enabled(db_path: str) -> bool:
+    """Whether the Web UI animates. Off by default, and when it cannot be read."""
+    try:
+        with get_db(db_path) as conn:
+            row = conn.execute("SELECT animations_enabled FROM app_settings WHERE id = 1").fetchone()
+        return bool(row and row[0])
+    except Exception:
+        logger.exception("Could not read the animation setting")
+        return False
 
 
 def validate_settings(data, *, from_form: bool = False):

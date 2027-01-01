@@ -34,7 +34,7 @@ from clients.linux_client import LinuxClient
 from clock_fake import FakeClock
 from config import Config
 from database import get_db, init_db
-from engine_fakes import FakeFleet, add_device, query
+from engine_fakes import FakeFleet, add_device, query, set_web_password
 from fake_routes import FakeLinux, FakePfSense, PfRoute, Route
 from services import connectivity, device_records, push_orchestrator, recovery
 from services.push_orchestrator import PushOrchestrator
@@ -336,9 +336,7 @@ class OutageModel(EngineModel):
         with get_db(db_path) as conn:
             conn.execute("UPDATE app_settings SET max_retry_attempts = ?, "
                          "audit_retention_days = 1", (max_attempts,))
-            conn.execute(
-                "UPDATE managed_devices SET web_username = 'admin', web_password = ? "
-                "WHERE device_type = 'pfsense'", (self.pfsense.password,))
+        set_web_password(db_path, self.pfsense.password)
         self._install_alias(monkeypatch)
 
         factories = {

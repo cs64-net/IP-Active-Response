@@ -112,7 +112,8 @@ class DNSBlockManager:
         return 30 <= interval <= 86400
 
     def create_entry(self, domain: str, dns_server: str, refresh_interval: int,
-                     stale_cleanup: bool = False, enabled: bool = True) -> dict:
+                     stale_cleanup: bool = False, enabled: bool = True,
+                     user: str = None) -> dict:
         """Validate inputs, create DB record, run initial lookup, return entry dict.
 
         Args:
@@ -174,6 +175,7 @@ class DNSBlockManager:
             self.db_path,
             event_type="dns_block_management",
             action=f"DNS block entry '{domain}' created",
+            user=user,
             details={
                 "entry_id": entry_id,
                 "domain": domain,

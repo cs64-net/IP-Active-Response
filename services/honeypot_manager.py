@@ -18,7 +18,8 @@ from typing import Optional
 from clients.net_security import global_settings
 from scripts.build_offline_bundle import default_output
 from database import get_db
-from services import paging
+from services import stored_secrets, vault
+from services import clock, lifetime, paging
 from services.blocklist_service import BlocklistService
 from services.rules_engine import RulesEngine, _write_audit_log
 from services.source_ownership import held_elsewhere
@@ -70,6 +71,16 @@ BLOCKED_VIEW = paging.View(
 )
 
 
+class TokenExpired(Exception):
+    """The token belongs to a honeypot but its Lifetime has passed."""
+
+
+def _new_token() -> tuple:
+    """A new token, the hash that is stored and the prefix that is shown."""
+    raw_token = "hpt_" + secrets.token_urlsafe(32)
+    return raw_token, hashlib.sha256(raw_token.encode()).hexdigest(), raw_token[:8]
+
+
 class HoneypotManager:
     """Central service for honeypot instance management and alert processing."""
 
@@ -86,7 +97,9 @@ class HoneypotManager:
         self.alert_forwarder = alert_forwarder
 
     def register_instance(self, name: str, ip_address: str, services: list,
-                          ports: Optional[dict] = None, server_url: str = "") -> dict:
+                          ports: Optional[dict] = None, server_url: str = "",
+                          lifetime_days: int = lifetime.DEFAULT_DAYS,
+                          user: str = None) -> dict:
         """Register a new honeypot instance.
 
         Generates a unique API token, stores the SHA-256 hash, and creates
@@ -101,11 +114,11 @@ class HoneypotManager:
             Dict with instance details and the raw API token (shown once).
 
         Raises:
-            ValueError: If name or IP address is already registered.
+            ValueError: If name or IP address is already registered, or the
+                Lifetime is not a whole number of days from 1 to 365.
         """
-        raw_token = "hpt_" + secrets.token_urlsafe(32)
-        token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
-        token_prefix = raw_token[:8]
+        expires_at = lifetime.expires_at(clock.now(), lifetime_days)
+        raw_token, token_hash, token_prefix = _new_token()
 
         services_json = json.dumps(services) if isinstance(services, list) else services
 
@@ -126,9 +139,11 @@ class HoneypotManager:
 
             cursor = conn.execute(
                 """INSERT INTO honeypot_instances
-                   (name, ip_address, services, token_hash, token_prefix, service_ports, server_url)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (name, ip_address, services_json, token_hash, token_prefix, json.dumps(ports or {}), server_url),
+                   (name, ip_address, services, token_hash, token_prefix, service_ports, server_url,
+                    token_expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (name, ip_address, services_json, token_hash, token_prefix, json.dumps(ports or {}), server_url,
+                 expires_at),
             )
             instance_id = cursor.lastrowid
 
@@ -136,6 +151,7 @@ class HoneypotManager:
             self.db_path,
             event_type="honeypot_management",
             action=f"Registered honeypot instance '{name}' ({ip_address})",
+            user=user,
             details={
                 "instance_id": instance_id,
                 "name": name,
@@ -153,9 +169,61 @@ class HoneypotManager:
             "services": services if isinstance(services, list) else json.loads(services),
             "token": raw_token,
             "token_prefix": token_prefix + "...",
+            "token_expires_at": expires_at,
         }
 
-    def delete_instance(self, instance_id: int) -> None:
+    def extend_token(self, instance_id: int, lifetime_days: int, user: str = None) -> str:
+        """Keep the token and set its expiry to *lifetime_days* from now.
+
+        Returns the new expiry.
+
+        Raises:
+            ValueError: If the Lifetime is invalid.
+            LookupError: If the instance does not exist.
+        """
+        expires_at = lifetime.expires_at(clock.now(), lifetime_days)
+        self._renew_token(instance_id, {"token_expires_at": expires_at},
+                          "Extended", lifetime_days, user)
+        return expires_at
+
+    def regenerate_token(self, instance_id: int, lifetime_days: int, user: str = None) -> dict:
+        """Replace the token, which ends the previous one at once.
+
+        Returns 'token', shown this once, and 'token_expires_at'. Raises as
+        ``extend_token`` does.
+        """
+        expires_at = lifetime.expires_at(clock.now(), lifetime_days)
+        raw_token, token_hash, token_prefix = _new_token()
+        self._renew_token(instance_id, {"token_hash": token_hash, "token_prefix": token_prefix,
+                                        "token_expires_at": expires_at},
+                          "Regenerated", lifetime_days, user)
+        return {"token": raw_token, "token_expires_at": expires_at}
+
+    def _renew_token(self, instance_id, values, verb, lifetime_days, user):
+        """Store token columns, whose names come from this class, and audit the change."""
+        assignments = ", ".join(f"{column} = ?" for column in values)
+        with get_db(self.db_path) as conn:
+            row = conn.execute("SELECT name FROM honeypot_instances WHERE id = ?",
+                               (instance_id,)).fetchone()
+            if not row:
+                raise LookupError(f"Honeypot instance with id {instance_id} not found.")
+            conn.execute(f"UPDATE honeypot_instances SET {assignments} WHERE id = ?",
+                         (*values.values(), instance_id))
+        _write_audit_log(
+            self.db_path,
+            event_type="honeypot_management",
+            action=f"{verb} the token of honeypot '{row['name']}' for {lifetime_days} days",
+            user=user,
+            details={"instance_id": instance_id, "name": row["name"],
+                     "token_expires_at": values["token_expires_at"]},
+        )
+
+    def get_expiring_tokens(self) -> list:
+        """Instances whose token has 7 days or less left or has expired, soonest first."""
+        return sorted((i for i in self.get_all_instances() if i["expiring_soon"]),
+                      key=lambda i: i["token_expires_at"] or "")
+
+    def delete_instance(self, instance_id: int, user: str = None) -> None:
         """Delete a honeypot instance, revoke its token, and unblock associated IPs.
 
         Unblocks the IPs that nothing else holds, then deletes the instance. The
@@ -202,6 +270,7 @@ class HoneypotManager:
             self.db_path,
             event_type="honeypot_management",
             action=f"Deleted honeypot instance '{name}' ({ip_address})",
+            user=user,
             details={
                 "instance_id": instance_id,
                 "name": name,
@@ -266,6 +335,9 @@ class HoneypotManager:
 
         Returns:
             Instance dict if found, None otherwise.
+
+        Raises:
+            TokenExpired: If the token is an instance's current one but expired.
         """
         token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
 
@@ -276,6 +348,8 @@ class HoneypotManager:
             ).fetchone()
             if not row:
                 return None
+            if lifetime.is_expired(row["token_expires_at"], clock.now()):
+                raise TokenExpired()
 
             staleness_threshold = self._get_staleness_threshold(conn)
             return self._row_to_instance_dict(row, staleness_threshold)
@@ -776,13 +850,20 @@ class HoneypotManager:
                 " FROM app_settings WHERE id = 1"
             ).fetchone()
             if row:
+                unreadable = {}
+                try:
+                    api_key = stored_secrets.open_elastic_key(
+                        row["elastic_api_key"], self.db_path)
+                except vault.DecryptError:
+                    api_key, unreadable = "", {"elastic_api_key_unreadable": True}
                 return {
+                    **unreadable,
                     "honeypot_timeout": row["honeypot_timeout"] if row["honeypot_timeout"] is not None else 86400,
                     "honeypot_staleness_threshold": row["honeypot_staleness_threshold"] if row["honeypot_staleness_threshold"] is not None else 3600,
                     "elastic_enabled": row["elastic_enabled"] if row["elastic_enabled"] is not None else 0,
                     "elastic_host": row["elastic_host"] or "",
                     "elastic_index": row["elastic_index"] if row["elastic_index"] is not None else "honeypot-alerts",
-                    "elastic_api_key": row["elastic_api_key"] or "",
+                    "elastic_api_key": api_key,
                     "elastic_tls_verify": row["elastic_tls_verify"] if row["elastic_tls_verify"] is not None else 1,
                     "syslog_enabled": row["syslog_enabled"] if row["syslog_enabled"] is not None else 0,
                     "syslog_host": row["syslog_host"] or "",
@@ -882,6 +963,17 @@ class HoneypotManager:
                     )
 
         with get_db(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")  # the saved key and host cannot change underneath
+            if elastic_host and elastic_api_key is None:
+                saved = conn.execute(
+                    "SELECT elastic_host, elastic_api_key FROM app_settings WHERE id = 1"
+                ).fetchone()
+                # A saved key belongs to the host it was entered for
+                if saved and saved["elastic_api_key"] and elastic_host != saved["elastic_host"]:
+                    raise ValueError(
+                        "Enter the Elasticsearch API key again to change the host. The saved "
+                        "key is not sent to a different host. For a host without a key, "
+                        "save an empty host first.")
             if timeout is not None:
                 conn.execute(
                     "UPDATE app_settings SET honeypot_timeout = ? WHERE id = 1",
@@ -910,7 +1002,7 @@ class HoneypotManager:
             if elastic_api_key is not None:
                 conn.execute(
                     "UPDATE app_settings SET elastic_api_key = ? WHERE id = 1",
-                    (elastic_api_key,),
+                    (stored_secrets.seal_elastic_key(elastic_api_key, self.db_path),),
                 )
             if elastic_tls_verify is not None:
                 conn.execute(
@@ -1209,8 +1301,15 @@ class HoneypotManager:
             except (json.JSONDecodeError, TypeError):
                 services = []
 
+        expires_at, now = row["token_expires_at"], clock.now()
+        left = lifetime.remaining(expires_at, now)
         return {
             "id": row["id"],
+            "token_expires_at": expires_at,
+            "remaining_seconds": int(left.total_seconds()),
+            "time_left": lifetime.describe(left),
+            "expired": lifetime.is_expired(expires_at, now),
+            "expiring_soon": lifetime.expiring_soon(expires_at, now),
             "name": row["name"],
             "ip_address": row["ip_address"],
             "services": services,

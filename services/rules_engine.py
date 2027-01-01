@@ -46,20 +46,23 @@ def _write_audit_log(db_path, event_type, action, user=None, target_ips=None,
             entry must keep it.
         operation_id: UUID string of the related operation (optional).
         details: Dict of extra context (will be JSON-serialized).
+
+    Returns:
+        The ID of the entry, or None if it could not be written.
     """
     target_ips_json = json.dumps(target_ips) if target_ips is not None else None
     details_json = json.dumps(details) if details is not None else None
 
     try:
         with get_db(db_path) as conn:
-            conn.execute(
+            return conn.execute(
                 """INSERT INTO audit_log
                    (event_type, user, action, target_ips, device_id, operation_id, details)
                    VALUES (?, ?, ?, ?,
                            (SELECT id FROM managed_devices WHERE id = ?), ?, ?)""",
                 (event_type, user, action, target_ips_json, device_id,
                  operation_id, details_json),
-            )
+            ).lastrowid
     except Exception:
         logger.exception("Failed to write audit log entry: event_type=%s action=%s",
                          event_type, action)
@@ -440,7 +443,7 @@ class RulesEngine:
                 """SELECT id, device_id, action, ip_addresses, status,
                           attempt_count, max_attempts, error_message,
                           created_at, started_at, completed_at, source, ip_notes,
-                          dismissed_at, next_retry_at
+                          dismissed_at, next_retry_at, failure_kind
                    FROM operation_queue
                    WHERE operation_id = ?""",
                 (operation_id,),
@@ -486,15 +489,16 @@ class RulesEngine:
                 ignored = bool(op["dismissed_at"])  # left out of the overall status
                 if op["dismissed_at"]:
                     status, error = "cancelled", None
-                elif not failed and status != "cancelled":
+                elif not failed and not (status == "cancelled"
+                                         and op["failure_kind"] == "offline"):
                     error = None
                     if status == "failed":  # nothing about it is a current problem
                         retried = (op["next_retry_at"] is not None
                                    and op["attempt_count"] < op["max_attempts"])
                         status = "pending" if retried else "cancelled"
                         ignored = not retried
-                elif failed and key in hidden:
-                    error = f"{len(failed)} IPs failed: {failed[0]}"
+                elif failed:
+                    error = device_records.current_error(error, failed, key in hidden)
                 if not ignored:
                     statuses.add(status)
 

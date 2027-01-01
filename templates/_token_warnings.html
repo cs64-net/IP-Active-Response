@@ -1,0 +1,14 @@
+{# Honeypot tokens that have 7 days or less left, for Roles that can
+   extend them (Requirements 8.4 and 14.6) #}
+{% if token_warnings and can('honeypot.extend_token') %}
+<div class="alert alert-warning" id="token-warnings" role="alert">
+    <div class="fw-semibold"><i class="bi bi-exclamation-triangle-fill me-1"></i>Honeypot tokens need renewal</div>
+    <ul class="mb-1 mt-1">
+        {% for instance in token_warnings %}
+        <li><strong>{{ instance.name }}</strong>:
+            {% if instance.expired %}token expired. Its alerts are refused.{% else %}token expires in {{ instance.time_left|replace(' left', '') }}.{% endif %}</li>
+        {% endfor %}
+    </ul>
+    {% if request.endpoint != 'honeypot.index' %}<a class="alert-link small" href="{{ url_for('honeypot.index') }}">Renew on the Honey Pot page</a>{% endif %}
+</div>
+{% endif %}

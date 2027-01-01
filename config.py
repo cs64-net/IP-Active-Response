@@ -9,4 +9,5 @@ class Config:
     DEFAULT_BLOCK_METHOD = "floating_rule"
     MONITOR_INTERVAL = 120  # seconds
     DEFAULT_ADMIN_USER = "admin"
-    DEFAULT_ADMIN_PASSWORD = "admin"
+    # Seeded by earlier releases. An account that still has it must change it.
+    LEGACY_ADMIN_PASSWORD = "admin"

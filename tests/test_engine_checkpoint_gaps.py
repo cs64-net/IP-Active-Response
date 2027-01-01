@@ -149,8 +149,6 @@ def test_ipv4_mapped_loopback_is_rejected(db, value):
 @pytest.fixture
 def web(client, tmp_path, monkeypatch):
     client.csrf = login(client)  # in the app's database, before the test one replaces it
-    with client.session_transaction() as session:
-        session.pop("must_change_password", None)
     client.db = make_db(tmp_path, monkeypatch)
     return client
 

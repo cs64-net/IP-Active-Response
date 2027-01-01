@@ -1,5 +1,6 @@
 """Edit Device dialog and password dialog defects (docs/UI_INVENTORY.md X-1 to X-3)."""
 import json
+import os
 import re
 from html.parser import HTMLParser
 
@@ -8,6 +9,7 @@ import pytest
 from conftest import login
 from database import get_db
 from engine_fakes import add_device, make_db, query
+from services import stored_secrets
 
 CLOUD = {
     "aws_waf": ("edit_aws_waf_", {"access_key": "AK", "secret_key": "SK"},
@@ -37,6 +39,10 @@ def stored(web):
     return row
 
 
+def credentials(web):
+    return json.loads(stored_secrets.open_device_value(stored(web), "cloud_credentials", web.db))
+
+
 @pytest.mark.parametrize("kind", CLOUD)
 def test_cloud_credentials_are_replaced_and_blanks_keep_them(web, kind, caplog):
     prefix, keys, extra = CLOUD[kind]
@@ -45,16 +51,16 @@ def test_cloud_credentials_are_replaced_and_blanks_keep_them(web, kind, caplog):
     blank = {prefix + k: "" for k in keys}
 
     edit(web, device_id, {**blank, "friendly_name": "kept"})
-    assert json.loads(stored(web)["cloud_credentials"]) == old
+    assert credentials(web) == old
 
     first = next(iter(keys))
     edit(web, device_id, {**blank, prefix + first: "NEW-VALUE"})
-    assert json.loads(stored(web)["cloud_credentials"]) == {**old, first: "NEW-VALUE"}
+    assert credentials(web) == {**old, first: "NEW-VALUE"}
 
     new = {k: f"NEW-{v}\r\nline2" for k, v in keys.items()}
     page = edit(web, device_id, {prefix + k: v for k, v in new.items()},
                 follow_redirects=True).get_data(as_text=True)
-    assert json.loads(stored(web)["cloud_credentials"]) == {
+    assert credentials(web) == {
         **{k: v.replace("\r\n", "\n") for k, v in new.items()}, **extra}
     assert "Device updated successfully." in page
     assert not any(v.split("\r\n")[0] in page + caplog.text for v in new.values())
@@ -183,10 +189,15 @@ def test_pfsense_dialog_submits_the_cleanup_choice_to_the_switch_endpoint(web):
 
 
 def test_forced_password_dialog_does_not_repeat_the_settings_dialog_id(web):
-    settings = web.get("/settings").get_data(as_text=True)
-    with web.session_transaction() as sess:
-        sess["must_change_password"] = True
-    forced = web.get("/devices").get_data(as_text=True)
+    settings = web.get("/settings/users").get_data(as_text=True)
+    set_flag = "UPDATE users SET must_change_password = ? WHERE username = 'analyst'"
+    with get_db(os.environ["DATABASE_PATH"]) as conn:
+        conn.execute(set_flag, (1,))
+    try:
+        forced = web.get("/devices").get_data(as_text=True)
+    finally:
+        with get_db(os.environ["DATABASE_PATH"]) as conn:
+            conn.execute(set_flag, (0,))
     modals = [set(re.findall(r'<div class="modal fade" id="([^"]+)"', page))
               for page in (settings, forced)]
     assert "changePasswordModal" in modals[0] and "forcePasswordModal" in modals[1]

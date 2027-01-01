@@ -13,17 +13,20 @@ from typing import Optional
 
 import os
 
-from flask import Blueprint, flash, jsonify, redirect, render_template, request, send_file, url_for
+from flask import (Blueprint, flash, jsonify, redirect, render_template, request, send_file,
+                   session, url_for)
 
 from auth import login_required
 from clients.net_security import global_settings
 from config import Config
 from scripts.build_offline_bundle import default_output
-from routes.api_routes import api_key_required
+from services import lifetime, paging
+from routes.api_routes import (credential_refused, api_key_required,
+                               record_invalid_credential, refuse_blocked_source)
 from routes.blocklist_routes import flash_result, request_summary
 from services.alert_forwarder import AlertForwarder
 from services.blocklist_service import BlocklistService
-from services.honeypot_manager import HoneypotManager
+from services.honeypot_manager import HoneypotManager, TokenExpired
 from services.server_address import configured_server_url, normalize_server_url
 from services.rules_engine import _write_audit_log
 
@@ -60,13 +63,24 @@ def _validate_honeypot_token() -> tuple:
         (instance_dict, None) on success, or
         (None, (json_response, status_code)) on failure.
     """
+    refused = refuse_blocked_source()
+    if refused:
+        return None, refused
+
     token = request.headers.get("X-Honeypot-Token", "").strip()
     if not token:
         return None, (jsonify({"success": False, "message": "Missing X-Honeypot-Token header."}), 401)
 
     manager = _get_honeypot_manager()
-    instance = manager.get_instance_by_token(token)
+    try:
+        instance = manager.get_instance_by_token(token)
+    except TokenExpired:
+        # Not counted as a guess: a honeypot that keeps reporting must not get
+        # its address blocked
+        credential_refused("expired")
+        return None, (jsonify({"success": False, "message": "Honeypot token expired"}), 401)
     if instance is None:
+        record_invalid_credential()
         return None, (jsonify({"success": False, "message": "Invalid or revoked honeypot token."}), 401)
 
     return instance, None
@@ -178,7 +192,7 @@ def offline_config_download():
 def offline_bundle_build():
     """Trigger an offline bundle build from the UI.
 
-    Auth: Session login (admin).
+    Auth: Session login, Honeypot_Admin or Admin.
     Returns: JSON with success status and bundle info.
     """
     if not _build_lock.acquire(blocking=False):
@@ -387,6 +401,7 @@ def _render_honeypot_page(**extra_context):
         settings=settings,
         offline_bundle_info=bundle_info,
         search=search,
+        token_warnings=[i for i in instances if i["expiring_soon"]],
     )
     ctx.update(extra_context)
     return render_template("honeypot.html", **ctx)
@@ -406,10 +421,17 @@ def add_instance():
 
     JSON body: {"name", "ip_address", "services": {"ssh": 2222, ...}}
     """
+    return _register_from_request()
+
+
+def _register_from_request():
+    """Validate the JSON body and register a honeypot. The token is returned only here."""
     def bad(message):
         return jsonify({"success": False, "message": message}), 400
 
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return bad("Send a JSON object.")
     name = str(data.get("name") or "").strip()
     ip_address = str(data.get("ip_address") or "").strip()
     ports = data.get("services")
@@ -430,6 +452,10 @@ def add_instance():
     if len(used) != len(set(used)):
         return bad("Two services use the same port.")
 
+    days = data.get("lifetime_days", lifetime.DEFAULT_DAYS)
+    if type(days) is not int or not lifetime.MIN_DAYS <= days <= lifetime.MAX_DAYS:
+        return bad("Lifetime must be a whole number of days from 1 to 365.")
+
     try:
         override = normalize_server_url(str(data.get("server_url") or ""), request.host_url)
     except ValueError as e:
@@ -437,13 +463,17 @@ def add_instance():
 
     manager = _get_honeypot_manager()
     try:
-        result = manager.register_instance(name, ip_address, list(ports), ports, server_url=override)
+        result = manager.register_instance(name, ip_address, list(ports), ports, server_url=override,
+                                           lifetime_days=days,
+                                           user=(getattr(request, "api_key_user", None)
+                                                 or session.get("user")))
         soc_url = override or configured_server_url() or request.host_url.rstrip("/")
         return jsonify({
             "success": True,
             "id": result["id"],
             "name": name,
             "token": result["token"],
+            "token_expires_at": result["token_expires_at"],
             "soc_url": soc_url,
             "config": manager.generate_instance_config(
                 manager.get_instance(result["id"]), result["token"], soc_url),
@@ -468,13 +498,48 @@ def instance_status(instance_id):
     return jsonify({"success": True, "connected": instance["last_alert_at"] is not None})
 
 
+def _renew_token(instance_id, regenerate):
+    """Extend or regenerate a token from a JSON body {"lifetime_days"}."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "message": "Send a JSON object."}), 400
+    manager = _get_honeypot_manager()
+    renew = manager.regenerate_token if regenerate else manager.extend_token
+    try:
+        result = renew(instance_id, data.get("lifetime_days", lifetime.DEFAULT_DAYS),
+                       user=session.get("user"))
+    except ValueError as e:
+        return jsonify({"success": False, "message": f"{e}."}), 400
+    except LookupError as e:
+        return jsonify({"success": False, "message": str(e)}), 404
+    if not regenerate:
+        return jsonify({"success": True, "token_expires_at": result})
+    response = jsonify({"success": True, **result})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@honeypot_bp.route("/honeypot/instances/<int:instance_id>/extend", methods=["POST"])
+@login_required
+def extend_token(instance_id):
+    """Give the current token a new Lifetime."""
+    return _renew_token(instance_id, regenerate=False)
+
+
+@honeypot_bp.route("/honeypot/instances/<int:instance_id>/regenerate", methods=["POST"])
+@login_required
+def regenerate_token(instance_id):
+    """Replace the token. The new one is returned only here."""
+    return _renew_token(instance_id, regenerate=True)
+
+
 @honeypot_bp.route("/honeypot/instances/<int:instance_id>/delete", methods=["POST"])
 @login_required
 def delete_instance(instance_id):
     """Delete a honeypot instance."""
     manager = _get_honeypot_manager()
     try:
-        manager.delete_instance(instance_id)
+        manager.delete_instance(instance_id, user=session.get("user"))
         flash("Honeypot instance deleted.")
     except ValueError as e:
         flash(str(e), "error")
@@ -554,6 +619,10 @@ def test_elasticsearch():
             saved = _get_honeypot_manager().get_settings()
             # Only send the saved key to the host it was saved for
             if settings.get("elastic_host") == saved.get("elastic_host"):
+                if saved.get("elastic_api_key_unreadable"):
+                    return jsonify({"success": False, "message": (
+                        "The stored Elasticsearch API key cannot be decrypted. "
+                        "Enter it again.")})
                 settings["elastic_api_key"] = saved.get("elastic_api_key")
         if _alert_forwarder is not None:
             result = _alert_forwarder.test_elasticsearch(settings)
@@ -796,13 +865,22 @@ def api_instances():
         return jsonify({"success": False, "message": "Internal server error."}), 500
 
 
+@honeypot_bp.route("/api/v1/honeypot/instances", methods=["POST"])
+@api_key_required
+def api_register_instance():
+    """Register a honeypot. Same body and validation as the setup wizard."""
+    return _register_from_request()
+
+
 @honeypot_bp.route("/api/v1/honeypot/alerts", methods=["GET"])
 @api_key_required
 def api_alerts():
     """Return recent honeypot alerts with pagination support."""
     try:
-        page = request.args.get("page", 1, type=int)
-        per_page = request.args.get("per_page", 50, type=int)
+        # Bounded, so that one request cannot read the whole history
+        page = min(max(request.args.get("page", 1, type=int), 1), 10**12)
+        per_page = min(max(request.args.get("per_page", 50, type=int), 1),
+                       paging.MAX_PAGE_SIZE)
         search = request.args.get("search", "", type=str).strip() or None
         manager = _get_honeypot_manager()
         result = manager.get_alerts(page=page, per_page=per_page, search=search)

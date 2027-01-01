@@ -1,3 +1,5 @@
--r requirements.txt
+# Uses the unhashed direct pins: requirements.txt is compiled for Linux and
+# Python 3.12, so hash checking fails on other platforms.
+-r requirements.in
 pytest==9.2.0
 hypothesis==6.178.0

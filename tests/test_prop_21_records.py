@@ -23,7 +23,7 @@ from hypothesis import strategies as st
 import engine_model
 from clients.errors import DeviceError
 from database import get_db
-from engine_fakes import query
+from engine_fakes import query, set_web_password
 from engine_model import DEVICES, EngineModel, temp_db
 from routes import operation_routes
 from services import device_records
@@ -105,10 +105,8 @@ class RecordModel(EngineModel):
         monkeypatch.setattr(engine_model, "_Faulty", _Device)
         super().__init__(db_path, monkeypatch, manual=manual)
         # Credentials the reconciliation reads need
+        set_web_password(db_path, self.pfsense.password, self.ids["pfsense"])
         with get_db(db_path) as conn:
-            conn.execute(
-                "UPDATE managed_devices SET web_username = 'admin', web_password = ? "
-                "WHERE id = ?", (self.pfsense.password, self.ids["pfsense"]))
             conn.execute("CREATE TABLE deleted_records (device_id INTEGER, ip TEXT)")
             conn.execute(
                 """CREATE TRIGGER log_record_delete AFTER DELETE ON device_records

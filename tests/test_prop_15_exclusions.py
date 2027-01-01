@@ -138,9 +138,36 @@ class ExclusionModel(OutageModel):
                                         "AND ip = ? AND confirmed = 1", (device_id, ip)))
                 and ipaddress.ip_network(ip) in self.held()[name])
 
+    def decommissioning(self):
+        return {r["id"] for r in query(
+            self.db, "SELECT id FROM managed_devices WHERE decommissioning = 1")}
+
+    def returned_to_service(self, key, returned, after):
+        """A cancel ended the cleanup of a device that must keep a listed IP.
+
+        A decommission removes listed IPs too. Once it is cancelled, the failed
+        removal of a listed IP is no longer work: the item is resolved, no
+        removal stays queued, and the engine does not believe the device holds
+        the IP unless it does.
+        """
+        device_id, action, ip = key
+        if not (action == "remove" and device_id in returned and ip in self.listed
+                and key in after and after[key]["resolved_at"]):
+            return False
+        queued = [value for row in query(
+            self.db, f"""SELECT COALESCE(pending_ips, ip_addresses) AS ips FROM operation_queue
+                         WHERE device_id = ? AND action = 'remove' AND {_UNFINISHED}""",
+            (device_id,)) for value in json.loads(row["ips"])]
+        confirmed = query(self.db, "SELECT 1 FROM device_records WHERE device_id = ? "
+                                   "AND ip = ? AND confirmed = 1", (device_id, ip))
+        return ip not in queued and (
+            not confirmed
+            or ipaddress.ip_network(ip) in self.held()[self.names[device_id]])
+
     def step(self, event):
         """Run one event and check what it queued and changed."""
         before, listed = self.items(), set(self.listed)
+        was_leaving = self.decommissioning()
         self.sent.clear()
         kind, args = event[0], event[1:]
         if kind == "fault":
@@ -152,8 +179,8 @@ class ExclusionModel(OutageModel):
         added, removed = self.listed - listed, listed - self.listed
         # A block ends every exclusion of the IP, and so does an unblock, except
         # that a decommissioning device keeps its removals (21.3)
-        leaving = {r["id"] for r in query(
-            self.db, "SELECT id FROM managed_devices WHERE decommissioning = 1")}
+        leaving = self.decommissioning()
+        returned = was_leaving - leaving if kind == "cancel" else set()
         for (device_id, action, ip), item in after.items():
             if action == "remove" and device_id in leaving and ip in added:
                 continue
@@ -175,7 +202,8 @@ class ExclusionModel(OutageModel):
             # a sweep or recovery that read the device and found nothing left to do
             if excluded(item) and key not in self.sent and not (
                     kind in ("sweep", "poll") and (self.settled_absent(key, after)
-                                                   or self.settled_present(key, after))):
+                                                   or self.settled_present(key, after))
+                    or self.returned_to_service(key, returned, after)):
                 assert excluded(after[key]), f"{event} ended the exclusion of {key}"
 
         queued = self.take_queued()
@@ -217,7 +245,22 @@ step = st.one_of(
          removed=["203.0.113.5/32"],  # a failed re-push, then the sweep finds the IP present
          sequence=[("block", ["203.0.113.5/32"]), ("poll", 0),
                    ("fault", "linux", "auth"), ("poll", 3600)])
+@example(max_attempts=1,  # cancelled cleanup
+         first=["203.0.113.5/32", "203.0.113.6/32", "2001:db8::5/128"],
+         faults=[("fault", "plain", "auth"), ("fault", "plain", "rejected"),
+                 ("fault", "pfsense", "auth"), ("fault", "plain", "partial")],
+         removed=["2001:db8::5/128", "203.0.113.5/32"],
+         sequence=[("poll", 0),
+                   ("unblock", ["203.0.113.5/32", "203.0.113.6/32", "2001:db8::5/128"]),
+                   ("fault", "plain", "auth"), ("poll", 0),
+                   ("block", ["203.0.113.5/32"]), ("poll", 0), ("poll", 0),
+                   ("decommission", "plain"),
+                   ("block", ["203.0.113.5/32", "203.0.113.6/32"]),
+                   ("fault", "plain", "auth"), ("fault", "plain", "auth"),
+                   ("fault", "plain", "auth"), ("cancel", 0)])
 def test_prop_15_exclusions_and_dismissals(max_attempts, first, faults, removed, sequence):
+    # The @example below named "cancelled cleanup" blocks a listed IP again on a
+    # decommissioning device whose removal of it failed, then cancels the cleanup
     """**Validates: Requirements 13.4, 13.9, 21.5**"""
     with temp_db() as (db, monkeypatch):
         model = ExclusionModel(db, monkeypatch, max_attempts)

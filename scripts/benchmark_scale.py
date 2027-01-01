@@ -34,7 +34,7 @@ def web_client(env):
     from auth import hash_password
     application = create_app()
     application.config["TESTING"] = True
-    env.sql("INSERT INTO users (username, password_hash) VALUES ('bench', ?)",
+    env.sql("INSERT INTO users (username, password_hash, role) VALUES ('bench', ?, 'admin')",
             [(hash_password(PASSWORD),)])
     client = application.test_client()
 
@@ -84,7 +84,7 @@ def fleet(env):
     env.sql(
         "INSERT INTO managed_devices (hostname, device_type, block_method, status, "
         "web_username, web_password, ssh_username, ssh_password) "
-        "VALUES (?, ?, ?, 'online', 'bench', 'placeholder', 'bench', 'placeholder')",
+        "VALUES (?, ?, ?, 'online', 'bench', '', 'bench', '')",
         [(f"device-{i}.invalid", kind, method) for i, (kind, method) in enumerate(kinds)])
     env.sql("UPDATE app_settings SET concurrency_limit = 10 WHERE id = 1")
     unreachable = set(range(1, FLEET_OFFLINE * 4, 4))  # ids spread over the types

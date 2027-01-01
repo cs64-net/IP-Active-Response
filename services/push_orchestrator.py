@@ -16,7 +16,8 @@ from typing import Dict, List
 
 from database import get_db, reuse_connections
 from services import (clock, connectivity, device_records, lockout, op_queue,
-                      route_tagging, seed_cleanup, settings, object_rename)
+                      route_tagging, seed_cleanup, settings, object_rename,
+                      stored_secrets)
 from services.ip_validation import canonical_ip, ip_variants
 from services.redaction import reason, redact
 from services.rules_engine import _UNFINISHED, _write_audit_log
@@ -276,6 +277,18 @@ CLIENT_REGISTRY = {
 }
 CLIENT_REGISTRY = {name: _with_tls_setting(f) for name, f in CLIENT_REGISTRY.items()}
 
+def client_factory(device_type: str, db_path):
+    """The registry factory for a stored device row, which opens its credentials.
+
+    The factory raises ``stored_secrets.SecretError``, an ``auth`` DeviceError,
+    if a credential cannot be decrypted. Returns None for an unknown type.
+    """
+    if device_type not in CLIENT_REGISTRY:
+        return None
+    return lambda device: CLIENT_REGISTRY[device_type](
+        stored_secrets.reveal(device, db_path))
+
+
 # IPs per add_rules_bulk / remove_rules_bulk call for types with a lower limit
 # than op_queue.CHUNK_SIZE. These are cloud types with hard capacity limits, so a
 # chunk that fails completely also fails the rest of its row without more calls.
@@ -339,19 +352,19 @@ def _retry_delay(conn, failures: int) -> int:
     return min(base * 2 ** min(failures - 1, 20), MAX_RETRY_DELAY)
 
 
-def _classify(exc: Exception, device: dict, context: str):
+def _classify(exc: Exception, device: dict, context: str, db_path=None):
     """Log a failed device call and return ``(message, kind)``.
 
     An exception that is not a ``DeviceError`` is ``rejected``, so the retry
     limit bounds it, and is logged with its traceback.
     """
-    message = reason(exc, device)
+    message = reason(exc, device, db_path)
     if isinstance(exc, DeviceError):
         logger.warning("%s on device %d: %s: %s", context, device["id"],
                        exc.kind, message)
         return message, exc.kind
     logger.error("%s on device %d\n%s", context, device["id"],
-                 redact(traceback.format_exc(), device))
+                 redact(traceback.format_exc(), device, db_path))
     return message, "rejected"
 
 
@@ -391,7 +404,7 @@ def _passes(conn, device: dict, action: str, ips: list) -> list:
     return list(calls.items())
 
 
-def _call_device(device: dict, action: str, client, send: list):
+def _call_device(device: dict, action: str, client, send: list, db_path=None):
     """Make one bulk call.
 
     Returns:
@@ -404,7 +417,7 @@ def _call_device(device: dict, action: str, client, send: list):
         call = client.add_rules_bulk if action == "add" else client.remove_rules_bulk
         return call(send), None, None, True
     except Exception as exc:
-        message, kind = _classify(exc, device, f"Error executing {action}")
+        message, kind = _classify(exc, device, f"Error executing {action}", db_path)
         ok = set(getattr(exc, "success", ())) & set(send)
         present = set(getattr(exc, "skipped", ())) & set(send)
         known = list(getattr(exc, "failed", ()))
@@ -463,12 +476,12 @@ def read_before_removals(db_path, device: dict, wait: bool = True):
 def settle_removals(db_path, device: dict):
     """``read_before_removals`` for a caller that holds the device lock."""
     try:
-        factory = CLIENT_REGISTRY.get(device["device_type"])
+        factory = client_factory(device["device_type"], db_path)
         if device["device_type"] == "linux" and route_tagging.backlog(db_path, device["id"]):
             route_tagging.tag_device(db_path, device, factory)
         seed_cleanup.settle(db_path, device, factory, seeded_only=False)
     except Exception as exc:
-        return _classify(exc, device, "Reading the device state failed")[1]
+        return _classify(exc, device, "Reading the device state failed", db_path)[1]
     return None
 
 
@@ -521,10 +534,11 @@ class PushOrchestrator:
             return None  # nothing is queued, so there is nothing to block
         try:
             if route_tagging.tag_device(
-                    self.db_path, device, CLIENT_REGISTRY.get(device["device_type"])):
+                    self.db_path, device,
+                    client_factory(device["device_type"], self.db_path)):
                 connectivity.record_reached(device_id, by_call=True, db_path=self.db_path)
         except Exception as exc:
-            message, kind = _classify(exc, device, "Route tagging failed")
+            message, kind = _classify(exc, device, "Route tagging failed", self.db_path)
             if kind == "unreachable":
                 connectivity.record_unreachable(device_id, db_path=self.db_path)
                 self._tag_failures.pop(device_id, None)
@@ -565,9 +579,10 @@ class PushOrchestrator:
             return []
         try:
             row_ids = seed_cleanup.run(
-                self.db_path, device, CLIENT_REGISTRY.get(device["device_type"]))
+                self.db_path, device, client_factory(device["device_type"], self.db_path))
         except Exception as exc:
-            _, kind = _classify(exc, device, "Reading the device state failed")
+            _, kind = _classify(
+                exc, device, "Reading the device state failed", self.db_path)
             if kind == "unreachable":
                 connectivity.record_unreachable(device_id, db_path=self.db_path)
                 self._seed_failures.pop(device_id, None)
@@ -814,11 +829,11 @@ class PushOrchestrator:
 
             # Read before the first chunk is filtered. A refused login is not
             # repeated, here or by the chunks
-            factory = _reusing(CLIENT_REGISTRY.get(device["device_type"]))
+            factory = _reusing(client_factory(device["device_type"], self.db_path))
             failure = lockout.refresh(
                 self.db_path, device, None if blocked else factory)
             if failure is not None and failure.kind == "auth":
-                blocked = (reason(str(failure), device), failure.kind)
+                blocked = (reason(str(failure), device, self.db_path), failure.kind)
 
             # Execute each operation
             for op in self._claim_rows(device_id, row_ids):
@@ -1037,7 +1052,7 @@ class PushOrchestrator:
                 for item in result.get("failed", []):
                     if isinstance(item, dict):
                         ip, own = item["ip"], item.get("error")
-                        errors[ip] = reason(own, device) if own else chunk_error
+                        errors[ip] = reason(own, device, self.db_path) if own else chunk_error
                     else:
                         ip = item
                         errors[ip] = chunk_error
@@ -1071,7 +1086,7 @@ class PushOrchestrator:
                 silent = f"The {device_type} device gave no reason for rejecting this IP"
                 errors = {ip: text or silent for ip, text in errors.items()}
                 if reasons:
-                    chunk_error = reason(f"{chunk_error}: {reasons[0]}", device)
+                    chunk_error = reason(f"{chunk_error}: {reasons[0]}", device, self.db_path)
             else:
                 errors = {ip: text or chunk_error for ip, text in errors.items()}
 
@@ -1356,10 +1371,11 @@ class PushOrchestrator:
             if device_type == "pfsense" and block_method == "floating_rule":
                 try:
                     from clients.pfsense_client import PfSenseClient
+                    password = stored_secrets.reveal(device, self.db_path).get("web_password")
                     client = PfSenseClient(
-                                        host=device["hostname"],
+                        host=device["hostname"],
                         username=device.get("web_username", ""),
-                        password=device.get("web_password", ""),
+                        password=password or "",
                         block_method=block_method,
                         alias_name=device.get("group_name"),
                     )

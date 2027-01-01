@@ -16,7 +16,7 @@ docker build -q -t ipar-app . | Out-Null
 "app image build exit $LASTEXITCODE"
 docker network create ipar-net | Out-Null
 docker run -d --name ipar-ssh --network ipar-net --cap-add NET_ADMIN ipar-ssh-img | Out-Null
-docker run -d --name ipar-app-e2e --network ipar-net ipar-app | Out-Null
+docker run -d --name ipar-app-e2e --network ipar-net -e ADMIN_PASSWORD=e2e-long-password-1 ipar-app | Out-Null
 Start-Sleep 8
 
 docker run --rm --network ipar-net -v "${PWD}:/app" -v "${out}:/out" -w /app -e APP=http://ipar-app-e2e:5000 -e SSH_HOST=ipar-ssh ipar-test python tests/e2e.py setup

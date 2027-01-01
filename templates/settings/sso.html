@@ -1,0 +1,246 @@
+{% extends "settings/_layout.html" %}
+
+{% block section %}
+<div class="card settings-card mb-4">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-globe me-2"></i>Public URL</h5>
+    </div>
+    <div class="card-body">
+        <p class="small text-muted">The address users and identity providers use to reach this application. Single sign-on needs HTTPS, or a localhost address for testing. With an HTTPS address, requests to it get Secure cookies and HSTS; a reverse proxy in front must pass on the Host header.</p>
+        <form method="POST" action="{{ url_for('sso.save_public_url') }}" class="d-flex flex-wrap gap-2">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="url" class="form-control" name="public_url" id="public-url" aria-label="Public URL" value="{{ public_url }}" placeholder="https://blocker.example.com" style="max-width:26rem">
+            <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </form>
+    </div>
+</div>
+
+<div class="card settings-card mb-4" id="sso-primary">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-box-arrow-in-right me-2"></i>Login page</h5>
+    </div>
+    <div class="card-body">
+        <form method="POST" action="{{ url_for('sso.save_primary') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="form-check form-switch mb-1">
+                <input class="form-check-input" type="checkbox" role="switch" id="sso-primary-switch" name="sso_primary" value="1"{% if sso_primary %} checked{% endif %}>
+                <label class="form-check-label" for="sso-primary-switch">Make SSO the primary sign-in</label>
+            </div>
+            <p class="small text-muted">The login page shows the SSO buttons, and local accounts sign in through a small "Local login" link. It applies only while a connection is enabled and usable.</p>
+            <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </form>
+    </div>
+</div>
+
+<div class="card settings-card mb-4">
+    <div class="card-body">
+        <details id="sso-help">
+            <summary class="fw-semibold">Setting up Cloudflare Access</summary>
+            <ol class="small mt-3 mb-2">
+                <li>Save the Public URL above. It must be the address you open this application with.</li>
+                <li>In Cloudflare, go to Zero Trust, Access controls, Applications, and create a new <strong>SaaS application</strong> with the <strong>OIDC</strong> protocol. A self-hosted or SAML application does not work.</li>
+                <li>Select the scopes <code>openid</code>, <code>email</code> and <code>profile</code>. Add <code>groups</code> only if you map groups here.</li>
+                <li>Copy the client ID and client secret, and add a connection here with them and your team name.</li>
+                <li>Copy the connection's redirect address from the table below into <strong>Redirect URLs</strong> in Cloudflare. If Cloudflare asks for one before the connection exists, enter a temporary value and replace it.</li>
+                <li>Add an Allow policy to the application. Access refuses everyone without one.</li>
+                <li>Use <strong>Test sign-in</strong>, then enable the connection.</li>
+            </ol>
+            <p class="small mb-0"><a href="https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/saas-apps/generic-oidc-saas/" target="_blank" rel="noopener noreferrer">Cloudflare's generic OIDC documentation</a></p>
+        </details>
+    </div>
+</div>
+
+<div class="card settings-card mb-4">
+    <div class="card-header d-flex flex-wrap gap-2 justify-content-between align-items-center">
+        <h5 class="mb-0"><i class="bi bi-person-badge me-2"></i>Single sign-on connections</h5>
+        <div class="d-flex flex-wrap gap-2">
+            {% for slug, preset in presets.items() %}
+            <a class="btn btn-sm btn-success" href="{{ url_for('settings.section', section='sso', add=slug) }}#connection-form"><i class="bi bi-plus-lg me-1"></i>{{ preset.label }}</a>
+            {% endfor %}
+        </div>
+    </div>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+        <table class="table table-hover mb-0" id="sso-table">
+            <thead>
+                <tr><th>Name</th><th>Redirect address</th><th>Status</th><th>Actions</th></tr>
+            </thead>
+            <tbody>
+                {% for c in connections %}
+                <tr>
+                    <td>
+                        <div class="fw-semibold">{{ c.name }}</div>
+                        <div class="small text-muted">{{ presets[c.preset].label }}</div>
+                        <div class="small text-muted">{% if c.mapping_count %}Access by group ({{ c.mapping_count }} mapped){% else %}Default access: {{ access_labels[c.default_access] }}{% endif %}</div>
+                        {% if c.everyone_admin %}<div class="small text-warning sso-everyone-admin"><i class="bi bi-exclamation-triangle me-1"></i>{{ everyone_admin_warning }}</div>{% endif %}
+                    </td>
+                    <td>
+                        {% if c.redirect_address %}<code class="text-break">{{ c.redirect_address }}</code>
+                        <button type="button" class="btn btn-sm btn-outline-secondary ms-1" data-copy="{{ c.redirect_address }}" aria-label="Copy the redirect address of {{ c.name }}">Copy</button>
+                        {% else %}<span class="text-muted small">Set the Public URL first.</span>{% endif %}
+                    </td>
+                    <td>
+                        <span class="badge {{ 'bg-success' if c.enabled else 'bg-secondary' }}">{{ 'Enabled' if c.enabled else 'Disabled' }}</span>
+                        {% if c.secret_unreadable %}<span class="badge bg-danger">Re-enter secret</span>{% endif %}
+                    </td>
+                    <td class="action-btn-group">
+                        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('settings.section', section='sso', edit=c.id) }}#connection-form">Edit</a>
+                        <button type="button" class="btn btn-sm btn-outline-info" data-test-url="{{ url_for('sso.test_sign_in', connection_id=c.id) }}">Test sign-in</button>
+                        <form method="POST" action="{{ url_for('sso.toggle', connection_id=c.id, action='disable' if c.enabled else 'enable') }}" class="d-inline">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button type="submit" class="btn btn-sm btn-outline-secondary">{{ 'Disable' if c.enabled else 'Enable' }}</button>
+                        </form>
+                        <form method="POST" action="{{ url_for('sso.remove', connection_id=c.id) }}" class="d-inline"
+                              data-confirm="Remove the connection &quot;{{ c.name }}&quot;? Its users can no longer sign in with it.">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button type="submit" class="btn btn-sm btn-outline-danger">Remove</button>
+                        </form>
+                    </td>
+                </tr>
+                {% else %}
+                <tr><td colspan="4" class="text-center text-muted py-3">No connections. Users sign in with local accounts.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        <div class="small text-danger px-3 py-2 d-none" id="sso-test-error" role="alert"></div>
+    </div>
+</div>
+
+{% if form %}
+{% set preset = presets[form.preset] %}
+{% set field, label, placeholder = preset.field %}
+<div class="card settings-card mb-4" id="connection-form">
+    <div class="card-header">
+        <h5 class="mb-0">{{ 'Edit' if form.id else 'Add' }} {{ preset.label }} connection</h5>
+    </div>
+    <div class="card-body">
+        <p class="small text-muted">{{ preset.help }}</p>
+        {% if form.id and public_url %}
+        {% set redirect_address = public_url ~ '/sso/' ~ form.id ~ '/callback' %}
+        <p class="small">Redirect address: <code class="text-break">{{ redirect_address }}</code>
+            <button type="button" class="btn btn-sm btn-outline-secondary ms-1" data-copy="{{ redirect_address }}">Copy</button></p>
+        {% endif %}
+        {% if form_error %}
+        <div class="alert alert-danger border border-danger" id="sso-not-saved" role="alert">
+            <div class="fw-bold"><i class="bi bi-x-octagon-fill me-2"></i>Not saved</div>
+            <div>{{ form_error }}</div>
+            {% if secret_dropped %}<div>The client secret you typed was not kept. Enter it again.</div>{% endif %}
+        </div>
+        {% endif %}
+        {# The fragment brings a refused submission back to the form and its reason #}
+        <form method="POST" action="{{ url_for('sso.edit', connection_id=form.id) if form.id else url_for('sso.add') }}#connection-form" style="max-width:40rem">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="preset" value="{{ form.preset }}">
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="sso-name">Name (shown on the sign-in button)</label>
+                <input type="text" class="form-control" id="sso-name" name="name" maxlength="64" required value="{{ form.name or '' }}">
+            </div>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="sso-{{ field }}">{{ label }}</label>
+                <input type="text" class="form-control" id="sso-{{ field }}" name="{{ field }}" required value="{{ form[field] or '' }}" placeholder="{{ placeholder }}">
+            </div>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="sso-client-id">Client ID</label>
+                <input type="text" class="form-control" id="sso-client-id" name="client_id" maxlength="255" required autocomplete="off" value="{{ form.client_id or '' }}">
+            </div>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="sso-client-secret">Client secret</label>
+                <input type="password" class="form-control" id="sso-client-secret" name="client_secret" autocomplete="new-password"
+                       {% if not form.id %}required{% else %}placeholder="Leave blank to keep the stored secret"{% endif %}>
+            </div>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="sso-scopes">Scopes</label>
+                <input type="text" class="form-control" id="sso-scopes" name="scopes" maxlength="255" required value="{{ form.scopes or '' }}">
+            </div>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="sso-group-claim">Group claim</label>
+                <input type="text" class="form-control" id="sso-group-claim" name="group_claim" maxlength="128" value="{{ form.group_claim or '' }}">
+                <div class="form-text">The ID token claim that lists the user's groups. Used only when groups are mapped below.</div>
+            </div>
+            <fieldset class="mb-3">
+                <legend class="fs-6 fw-semibold">Group mappings (optional)</legend>
+                <p class="form-text mt-0">Leave every list empty if you do not use groups: the application then does not ask the provider for them, and the default access below applies. To see your group names with Test sign-in, first enter a group here.</p>
+                <p class="form-text mt-0">One group value per line, exactly as the provider sends it. With any group listed, only members of a listed group can sign in, and a member of several gets the highest role: Admin, then Honeypot Admin, Privileged SOC Operator and SOC Operator. Changing who gets access signs out the users of this connection.</p>
+                <div class="row g-3">
+                    {% for value, name in role_choices|reverse %}
+                    {% set group_field = {'admin': 'admin_groups', 'honeypot_admin': 'honeypot_admin_groups',
+                        'privileged_soc_operator': 'privileged_groups', 'soc_operator': 'operator_groups'}[value] %}
+                    <div class="col-12 col-md-6">
+                        <label class="form-label small fw-semibold" for="sso-{{ group_field|replace('_', '-') }}">Groups with the {{ name }} role</label>
+                        <textarea class="form-control" id="sso-{{ group_field|replace('_', '-') }}" name="{{ group_field }}" rows="4" spellcheck="false">{{ form[group_field] or '' }}</textarea>
+                    </div>
+                    {% endfor %}
+                </div>
+            </fieldset>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="sso-default-access">Default access</label>
+                <select class="form-select" id="sso-default-access" name="default_access">
+                    {% for value, label in access_labels.items() %}
+                    <option value="{{ value }}"{% if value == (form.default_access or 'none') %} selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+                <div class="form-text">What every user of this provider gets when no groups are mapped.</div>
+                {% set everyone_admin = form.default_access == 'admin' and not (form.admin_groups or form.honeypot_admin_groups or form.privileged_groups or form.operator_groups) %}
+                <div class="alert alert-warning small mt-2 mb-0{% if not everyone_admin %} d-none{% endif %}" id="sso-everyone-admin" role="alert">{{ everyone_admin_warning }}</div>
+            </div>
+            <div class="mb-3 form-check">
+                <input type="hidden" name="sso_primary_offered" value="1">
+                <input class="form-check-input" type="checkbox" id="sso-form-primary" name="sso_primary" value="1"{% if (form.sso_primary if form_error else sso_primary) %} checked{% endif %}>
+                <label class="form-check-label" for="sso-form-primary">Make SSO the primary sign-in</label>
+                <div class="form-text">One setting for the whole login page, not only this connection. It takes effect once a connection is enabled.</div>
+            </div>
+            <button type="submit" class="btn btn-primary">Save</button>
+            <a class="btn btn-secondary" href="{{ url_for('settings.section', section='sso') }}">Cancel</a>
+        </form>
+    </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+{{ super() }}
+<script nonce="{{ csp_nonce() }}">
+(function() {
+    var error = document.getElementById('sso-test-error');
+    document.querySelectorAll('[data-copy]').forEach(function(button) {
+        button.addEventListener('click', function() {
+            var text = button.getAttribute('data-copy');
+            // The clipboard API exists only over HTTPS and on localhost; elsewhere select
+            // the shown address for Ctrl+C
+            function manual() { window.getSelection().selectAllChildren(button.previousElementSibling); }
+            if (!navigator.clipboard) { manual(); return; }
+            navigator.clipboard.writeText(text).then(function() { button.textContent = 'Copied'; }, manual);
+        });
+    });
+    var warning = document.getElementById('sso-everyone-admin');
+    if (warning) {
+        var form = warning.closest('form');
+        form.addEventListener('input', function() {
+            var mapped = Array.prototype.some.call(form.querySelectorAll('textarea'), function(t) { return t.value.trim(); });
+            warning.classList.toggle('d-none', mapped || form.elements.default_access.value !== 'admin');
+        });
+    }
+    function fail(message) {
+        error.textContent = message;
+        error.classList.remove('d-none');
+    }
+    // Fetch the provider's address, then go there: the Content Security Policy
+    // blocks a form post that redirects to another site.
+    document.querySelectorAll('[data-test-url]').forEach(function(button) {
+        button.addEventListener('click', function() {
+            button.disabled = true;
+            error.classList.add('d-none');
+            fetch(button.getAttribute('data-test-url'), {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}})
+                .then(function(r) { return r.json(); })
+                .then(function(data) {
+                    if (data.success) { window.location.assign(data.url); return; }
+                    fail(data.message);
+                    button.disabled = false;
+                })
+                .catch(function() { fail('Request failed.'); button.disabled = false; });
+        });
+    });
+})();
+</script>
+{% endblock %}

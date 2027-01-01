@@ -166,10 +166,10 @@ def _store(db_path, device_id, **columns):
             "WHERE id = ?", (*columns.values(), device_id))
 
 
-def _factory(device: dict, versions=None):
+def _factory(db_path, device: dict, versions=None):
     """The registry factory, limited to the AWS IP sets that are renamed."""
-    from services.push_orchestrator import CLIENT_REGISTRY
-    factory = CLIENT_REGISTRY[device["device_type"]]
+    from services.push_orchestrator import client_factory
+    factory = client_factory(device["device_type"], db_path)
 
     def build(named):
         client = factory(named)
@@ -236,7 +236,7 @@ def _rename(db_path, device_id, changes):
             f"Object name not changed, '{old_name}' stays in use: the app adds "
             f"suffixes to object names, so '{old_name}' and '{new_name}' would share "
             "an object on the device. Choose a different name.")
-    factory = _factory(device, _changed_versions(device, updated))
+    factory = _factory(db_path, device, _changed_versions(device, updated))
 
     def refused(why):
         return False, f"Object name not changed, '{old_name}' stays in use: {why}"
@@ -251,7 +251,7 @@ def _rename(db_path, device_id, changes):
         if new.object_exists():
             return refused(f"an object named '{new_name}' already exists on the device.")
     except Exception as exc:
-        return refused(f"checking the device failed: {reason(str(exc), device)}")
+        return refused(f"checking the device failed: {reason(str(exc), device, db_path)}")
 
     _store(db_path, device_id, pending_name=_encode(device, updated),
            rename_state="building")
@@ -273,8 +273,8 @@ def _rename(db_path, device_id, changes):
             old.repoint_floating_rules(old.alias_name, new.alias_name)
     except Exception as exc:
         logger.warning("Name change of device %s failed while %s: %s",
-                       device_id, step, reason(str(exc), device))
-        ok, message = refused(f"{step} failed: {reason(str(exc), device)}")
+                       device_id, step, reason(str(exc), device, db_path))
+        ok, message = refused(f"{step} failed: {reason(str(exc), device, db_path)}")
         if recover(db_path, _load(db_path, device_id))["pending_name"]:
             message += (f" The new object '{new_name}' could not be cleaned up yet; "
                         "this is retried before the next dispatch.")
@@ -295,7 +295,7 @@ def _rename(db_path, device_id, changes):
             gone = not old.object_exists()
     except Exception as exc:
         logger.warning("Old object of device %s kept: %s",
-                       device_id, reason(str(exc), device))
+                       device_id, reason(str(exc), device, db_path))
         gone = False
     if gone:
         _store(db_path, device_id, previous_name=None, rename_state=None)
@@ -318,7 +318,7 @@ def recover(db_path, device: dict) -> dict:
     device_id = device["id"]
     try:
         updated = _overlay(device, device["pending_name"])
-        factory = _factory(device, _changed_versions(device, updated))
+        factory = _factory(db_path, device, _changed_versions(device, updated))
         new = factory(updated)
         if device["rename_state"] == "repointing":
             old = factory(device)
@@ -331,11 +331,11 @@ def recover(db_path, device: dict) -> dict:
             if not new.probe().reachable:
                 raise
             logger.warning("Left the new object '%s' on device %s: %s",
-                           describe(updated), device_id, reason(str(exc), device))
+                           describe(updated), device_id, reason(str(exc), device, db_path))
         _store(db_path, device_id, pending_name=None, rename_state=None)
     except Exception as exc:
         logger.warning("Could not undo the name change of device %s: %s",
-                       device_id, reason(str(exc), device))
+                       device_id, reason(str(exc), device, db_path))
     return _load(db_path, device_id)
 
 
@@ -356,13 +356,13 @@ def remove_old(db_path, device_id: int) -> tuple:
         previous = _overlay(device, device["previous_name"])
         name = describe(previous)
         try:
-            old = _factory(device, _changed_versions(previous, device))(previous)
+            old = _factory(db_path, device, _changed_versions(previous, device))(previous)
             old.remove_object()
             if old.object_exists():
                 raise RuntimeError("the object is still there")
         except Exception as exc:
             return False, (f"The old object '{name}' is left on the device: "
-                           f"{reason(str(exc), device)}")
+                           f"{reason(str(exc), device, db_path)}")
         _store(db_path, device_id, previous_name=None, rename_state=None)
         return True, f"Old object '{name}' removed."
     finally:

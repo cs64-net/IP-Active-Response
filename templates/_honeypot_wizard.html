@@ -1,4 +1,4 @@
-<style>
+<style nonce="{{ csp_nonce() }}">
     #hpWizard .modal-content { background:#15181e; border:1px solid rgba(255,255,255,.08); border-radius:1.25rem; overflow:hidden; }
     .hp-rail { background:linear-gradient(170deg,#312e81,#1e1b4b 60%,#15181e); padding:1.75rem 1.25rem; }
     .hp-rail li { list-style:none; display:flex; align-items:center; gap:.75rem; padding:.55rem 0; color:rgba(255,255,255,.45); font-size:.9rem; }
@@ -39,7 +39,9 @@
                   <input class="form-control form-control-lg" id="hpName" maxlength="64" placeholder="dmz-decoy-1" autocomplete="off"></div>
                 <div class="col-md-6"><label class="form-label small fw-semibold" for="hpIp">IP address</label>
                   <input class="form-control form-control-lg" id="hpIp" placeholder="10.0.0.50" autocomplete="off"></div>
-                <div class="col-12"><label class="form-label small fw-semibold" for="hpDistro">Linux distribution</label>
+                <div class="col-md-6"><label class="form-label small fw-semibold" for="hpDays">Token lifetime (days)</label>
+                  <input type="number" class="form-control" id="hpDays" value="30" min="1" max="365" step="1"></div>
+                <div class="col-md-6"><label class="form-label small fw-semibold" for="hpDistro">Linux distribution</label>
                   <select class="form-select" id="hpDistro">
                     <option value="ubuntu">Ubuntu 22.04, 24.04, 26.04</option>
                     <option value="debian">Debian 12, 13</option>
@@ -75,7 +77,9 @@
               <p class="small">The honeypot will connect to <code id="hpServerUsed"></code></p>
               <div class="alert alert-danger small py-2 d-none" id="hpNoBundle">
                 The offline bundle has not been built yet.
-                <button type="button" class="btn btn-sm btn-light ms-2" onclick="buildOfflineBundle(this)">Build it now</button></div>
+                {% if can('honeypot.offline_bundle_build') %}
+                <button type="button" class="btn btn-sm btn-light ms-2" data-build-bundle>Build it now</button>
+                {% else %}Ask a Honeypot Admin to build it.{% endif %}</div>
               <ul class="nav nav-pills small mb-3">
                 <li class="nav-item"><button type="button" class="nav-link active" data-bs-toggle="pill" data-bs-target="#hpTabScript">Install command</button></li>
                 <li class="nav-item"><button type="button" class="nav-link" data-bs-toggle="pill" data-bs-target="#hpTabCopy">No network to server</button></li>
@@ -114,7 +118,7 @@ opencanaryd --start</pre>
                   <button type="button" class="btn btn-sm btn-outline-light" data-copy="hpPip"><i class="bi bi-clipboard me-1"></i>Copy</button>
                 </div>
                 <div class="tab-pane fade" id="hpTabKey">
-                  <p class="small mb-1">API token. It is shown only now.</p>
+                  <p class="small mb-1">API token. It is shown only now. It expires <span id="hpExpiry"></span> UTC.</p>
                   <pre class="hp-code" id="hpToken"></pre>
                   <button type="button" class="btn btn-sm btn-outline-light" data-copy="hpToken"><i class="bi bi-clipboard me-1"></i>Copy</button>
                 </div>
@@ -142,7 +146,7 @@ opencanaryd --start</pre>
   </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 function buildOfflineBundle(btn) {
     var original = btn.innerHTML;
     btn.disabled = true;
@@ -161,6 +165,12 @@ function buildOfflineBundle(btn) {
             ui.toast('Build failed: ' + err.message, {type: 'error'});
         });
 }
+
+// The build buttons of the wizard and of the honeypot page
+document.addEventListener('click', function(event) {
+    var button = event.target.closest('[data-build-bundle]');
+    if (button) buildOfflineBundle(button);
+});
 
 function copyText(id, btn) {
     var text = document.getElementById(id).textContent;
@@ -252,6 +262,7 @@ function copyText(id, btn) {
             'bundle | tar -xz && curl -sSf' + insecure + ' ' + header + 'config -o opencanary.conf && sudo bash install.sh --yes --config "$PWD/opencanary.conf"';
         $('hpConf').textContent = JSON.stringify(data.config, null, 4);
         $('hpToken').textContent = data.token;
+        $('hpExpiry').textContent = data.token_expires_at.slice(0, 16);
         $('hpServerUsed').textContent = data.soc_url;
         $('hpDistroNote').textContent = NOTES[$('hpDistro').value];
         $('hpNoBundle').classList.toggle('d-none', data.bundle_available);
@@ -282,7 +293,7 @@ function copyText(id, btn) {
         fetch("{{ url_for('honeypot.add_instance') }}", {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({name: $('hpName').value.trim(), ip_address: $('hpIp').value.trim(), services: ports, server_url: $('hpServer').value.trim()})
+            body: JSON.stringify({name: $('hpName').value.trim(), ip_address: $('hpIp').value.trim(), services: ports, server_url: $('hpServer').value.trim(), lifetime_days: Number($('hpDays').value)})
         })
             .then(function(r) { return r.json(); })
             .then(function(data) {
@@ -297,6 +308,8 @@ function copyText(id, btn) {
     $('hpNext').addEventListener('click', function() {
         if (step === 0) {
             if (!$('hpName').value.trim() || !$('hpIp').value.trim()) { $('hpError').textContent = 'Enter a name and an IP address.'; return; }
+            var days = Number($('hpDays').value);
+            if (!Number.isInteger(days) || days < 1 || days > 365) { $('hpError').textContent = 'Token lifetime must be a whole number of days from 1 to 365.'; return; }
             show(1);
         } else if (step === 1) { create(); }
         else if (step === 2) { show(3); }

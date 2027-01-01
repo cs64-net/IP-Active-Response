@@ -44,7 +44,7 @@ Static backdrop; Escape is disabled.
 
 | ID | Function | Request or behavior | Result |
 |---|---|---|---|
-| S-14 | Feature overview (Block IPs, Honeypots, Geo-Block, Threat Feeds, DNS Blocking) with entrance animations | Display only | Pass (throwaway instance) |
+| S-14 | Feature overview (Block IPs, Honeypots, Geo-Block, Threat Feeds, DNS Blocking); entrance animations when Animations is on (T-20) | Display only | Pass (throwaway instance) |
 | S-15 | "Get Started", Escape or backdrop close; closing by any route records it as seen | POST `/welcome-seen` | Pass (throwaway instance) |
 
 ## Login (`login.html`, GET `/login`)
@@ -55,8 +55,10 @@ No navbar or footer.
 |---|---|---|---|
 | L-1 | Logo, product and suite names, credit line | Display only | Pass |
 | L-2 | Sign-in form: Username, Password (both required, autocomplete), Sign In button and Enter key | AJAX POST `/login` with `X-Requested-With` | Pass |
-| L-3 | Success: spinner, card animation, "Authenticated", redirect to `redirect` or `/dashboard` | Client | Pass |
-| L-4 | Failure: card shake and server message, or "Connection error. Please try again." | Client | Pass |
+| L-3 | Success: spinner, "Authenticated", card animation when Animations is on (T-20; off, there is no wait), redirect to `redirect` or `/dashboard` | Client | Pass |
+| L-4 | Failure: server message (with a card shake when Animations is on), or "Connection error. Please try again." | Client | Pass |
+| L-5 | "Sign in with <name>" link for each enabled SSO connection, under the form | GET `/sso/<id>/start` | Pass |
+| L-6 | With SSO as the primary sign-in and a usable connection: large SSO buttons, and L-2 folded behind a "Local login" link (a `<details>` element, so no script is needed). `?local=1` opens it, which a refused sign-in without JavaScript redirects to | Server-drawn | Pass |
 
 ## Dashboard (`dashboard.html`, GET `/dashboard`)
 
@@ -286,7 +288,19 @@ Cancel, close and Save Changes on all types. Blank secrets keep the stored value
 | ED-12 | Linux and other types: SSH port, username, password, key text, key path, sudo password | `ssh_*`, `sudo_password` | Pass (live Linux and throwaway instance) |
 | ED-13 | Verify device identity (non-cloud types) and legacy SHA-1 SSH (hidden for pfSense, UniFi, Check Point) | `verify_identity`, `ssh_legacy` | Pass |
 
-## Settings (`settings.html`, GET `/settings`)
+## Settings (`templates/settings/`, GET `/settings/<section>`)
+
+Each section has its own page: General (`/settings/general`: default object name, T-7, T-20), Engine and health checks (`engine`: T-4, T-5, T-6, T-8 to T-10), Security (`security`: T-1, T-2, and a warning while `SECRET_KEY` is not set), Users (`users`: T-11 to T-14, with a Role select of SOC Operator, Privileged SOC Operator, Honeypot Admin and Admin), Single sign-on (`sso`: connections, with one group list per Role and a default access, the "Make SSO the primary sign-in" switch, which the add and edit forms also offer as a checkbox, and a "Not saved" box in the form when a submission is refused), Honeypot (`honeypot`: T-3) and API (`api`: T-15 to T-19). A saved form returns to its section. A SOC Operator and a Privileged SOC Operator have only `/settings/account`, which changes their own password. A Honeypot Admin has Account and Honeypot.
+
+## Roles
+
+A control is drawn only for a Role that can use it.
+
+| Controls | Lowest Role |
+|---|---|
+| Dashboard honeypot tabs | SOC Operator |
+| Honey Pot page (H-1 to H-3, H-5, H-6, H-8 to H-10, bundle status in H-18), wizard (W-1 to W-13), token extend and regenerate, token warnings | Privileged SOC Operator |
+| H-4, H-7, H-11 to H-17, Rebuild and Build Bundle (H-18, W-6), Dashboard honeypot unblock, T-3 | Honeypot Admin |
 
 | ID | Function | Request or behavior | Result |
 |---|---|---|---|
@@ -309,14 +323,15 @@ Cancel, close and Save Changes on all types. Blank secrets keep the stored value
 | T-17 | API key table: name, prefix, created by, created, last used; loading, empty and error states | GET `/api/v1/keys` | Pass; the error state was not forced |
 | T-18 | Delete API key (native `confirm`; failure native `alert`) | DELETE `/api/v1/keys/<id>` | Pass |
 | T-19 | API usage examples with the server's address | Display | Pass |
+| T-20 | Animations switch (General, "Appearance" card), off by default, for all users; off: no entrance fade-in, hover movement, transitions, modal, tab or collapse fades, login or welcome animations. Loading spinners still turn. Reduced motion still applies when on. Changes are audited | POST `/settings/animations` | Automated test |
 
 ## About (`about.html`, GET `/about`)
 
 | ID | Function | Request or behavior | Result |
 |---|---|---|---|
 | B-1 | Logo, name, version, description | Display | Pass |
-| B-2 | Feature cards, Quick Start, other products, each with entrance animation | Display | Pass |
-| B-3 | Lab Edition disclaimer; click "the Cyber Membrane team" to reveal the contact address | Client | Pass |
+| B-2 | Feature cards, Quick Start, other products; entrance animation when Animations is on (T-20) | Display | Pass |
+| B-3 | Lab Edition disclaimer | Display | Pass |
 
 ## Native popups to replace (task 30.4)
 

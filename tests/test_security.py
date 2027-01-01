@@ -83,18 +83,30 @@ def test_api_uses_key_not_csrf(client):
     assert response.status_code == 401
 
 
-def test_default_password_must_be_changed(client):
-    csrf = login(client, "admin", "admin")
-    blocked = client.post("/users/add", json={"username": "abc", "password": "x" * 12},
-                          headers={"X-CSRF-Token": csrf})
-    assert blocked.status_code == 403
-    assert client.get("/settings").status_code == 302
+def test_flagged_account_must_change_its_password(client):
+    with get_db() as conn:
+        conn.execute("INSERT INTO users (username, password_hash, must_change_password, role) "
+                     "SELECT 'fresh', password_hash, 1, 'admin' FROM users WHERE username='analyst'")
+    try:
+        headers = {"X-CSRF-Token": login(client, "fresh")}
+        blocked = client.post("/users/add", json={"username": "abc", "password": "x" * 12},
+                              headers=headers)
+        assert blocked.status_code == 403
+        assert client.get("/settings").status_code == 302
+        same = {"current_password": PASSWORD, "new_password": PASSWORD}
+        assert client.post("/users/change-password", json=same, headers=headers).status_code == 400
+        new = {"current_password": PASSWORD, "new_password": "another-long-password"}
+        assert client.post("/users/change-password", json=new, headers=headers).status_code == 200
+        assert client.get("/settings", follow_redirects=True).status_code == 200
+    finally:
+        with get_db() as conn:
+            conn.execute("DELETE FROM users WHERE username='fresh'")
 
 
 def test_removed_user_loses_session(client):
     with get_db() as conn:
-        conn.execute("INSERT INTO users (username, password_hash) SELECT 'temp', password_hash "
-                     "FROM users WHERE username='analyst'")
+        conn.execute("INSERT INTO users (username, password_hash, role) SELECT 'temp', password_hash, "
+                     "'admin' FROM users WHERE username='analyst'")
     login(client, "temp")
     assert client.get("/users").status_code == 200
     with get_db() as conn:
@@ -119,7 +131,7 @@ def test_security_headers(client):
 
 
 @pytest.mark.parametrize("path", [
-    "/dashboard", "/devices", "/settings", "/honeypot", "/feeds", "/dns-blocks", "/operations",
+    "/dashboard", "/devices", "/settings", "/settings/api", "/honeypot", "/feeds", "/dns-blocks", "/operations",
     "/about",
 ])
 def test_pages_render(client, path):

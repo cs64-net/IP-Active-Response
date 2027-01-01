@@ -5,9 +5,11 @@ WORKDIR /app
 # Install system dependencies (dig for DNS block lookups)
 RUN apt-get update && apt-get install -y --no-install-recommends dnsutils curl && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
+# Install the hash-pinned Python dependencies, then remove the installers
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt \
+    && pip uninstall --yes pip \
+    && rm -rf /usr/local/lib/python3.12/ensurepip
 
 # Copy application code
 COPY app.py config.py database.py auth.py rate_limiter.py security.py ./

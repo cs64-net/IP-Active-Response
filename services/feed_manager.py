@@ -13,7 +13,7 @@ import time
 from urllib.parse import urlparse
 
 from database import get_db
-from services import settings
+from services import redaction, settings
 from services.blocklist_service import BlocklistService
 from services.diff_sync_engine import DiffSyncEngine
 from services.feed_parser import FeedParser
@@ -78,7 +78,8 @@ class FeedManager:
                 )
 
 
-    def create_feed(self, name: str, url: str, refresh_interval: int, enabled: bool = True) -> dict:
+    def create_feed(self, name: str, url: str, refresh_interval: int, enabled: bool = True,
+                    user: str = None) -> dict:
         """Validate URL, test fetch, create feed record.
 
         - Validates URL scheme (http/https only)
@@ -146,10 +147,11 @@ class FeedManager:
             self.db_path,
             event_type="feed_management",
             action=f"Feed '{name}' created",
+            user=user,
             details={
                 "feed_id": feed_id,
                 "name": name,
-                "url": url,
+                "url": redaction.feed_url(url),
                 "refresh_interval": refresh_interval,
                 "enabled": enabled,
                 "test_ip_count": parse_result.valid_count,
@@ -157,7 +159,8 @@ class FeedManager:
         )
 
         logger.info("Created feed '%s' (id=%d, url=%s, interval=%ds, ips=%d)",
-                     name, feed_id, url, refresh_interval, parse_result.valid_count)
+                     name, feed_id, redaction.feed_url(url), refresh_interval,
+                     parse_result.valid_count)
 
         return self._feed_to_dict(feed_id, ip_count=parse_result.valid_count)
 
@@ -230,14 +233,15 @@ class FeedManager:
                 values,
             )
 
+        logged = {k: redaction.feed_url(v) if k == "url" else v
+                  for k, v in kwargs.items() if k in allowed_fields}
         _write_audit_log(
             self.db_path,
             event_type="feed_management",
             action=f"Feed id={feed_id} updated",
-            details={"feed_id": feed_id, "updates": {k: v for k, v in kwargs.items() if k in allowed_fields}},
+            details={"feed_id": feed_id, "updates": logged},
         )
-
-        logger.info("Updated feed id=%d: %s", feed_id, updates)
+        logger.info("Updated feed id=%d: %s", feed_id, logged)
         return self._feed_to_dict(feed_id)
 
     def delete_feed(self, feed_id: int) -> None:
@@ -354,7 +358,7 @@ class FeedManager:
 
         logger.info("Feed id=%d %s", feed_id, state_str)
 
-    def refresh_feed(self, feed_id: int, trigger: str = "manual") -> dict:
+    def refresh_feed(self, feed_id: int, trigger: str = "manual", user: str = None) -> dict:
         """Execute a full refresh cycle for a feed.
 
         1. Log refresh start
@@ -389,7 +393,7 @@ class FeedManager:
         # Log refresh start
         logger.info(
             "Refresh started for feed '%s' (url=%s, trigger=%s)",
-            feed_name, feed_url, trigger,
+            feed_name, redaction.feed_url(feed_url), trigger,
         )
 
         start_time = time.time()
@@ -477,6 +481,7 @@ class FeedManager:
                 self.db_path,
                 event_type="feed_refresh",
                 action=f"Feed '{feed_name}' refreshed ({trigger})",
+                user=user,
                 details={
                     "feed_id": feed_id,
                     "feed_name": feed_name,
@@ -513,7 +518,7 @@ class FeedManager:
             # Log error
             logger.error(
                 "Refresh failed for feed '%s': %s (status_code=%s)",
-                feed_name, e, status_code,
+                feed_name, redaction.feed_error(e, feed_url), status_code,
             )
 
             # Update feed status to 'failed', retain previous IPs
@@ -532,11 +537,12 @@ class FeedManager:
                 self.db_path,
                 event_type="feed_refresh",
                 action=f"Feed '{feed_name}' refresh failed ({trigger})",
+                user=user,
                 details={
                     "feed_id": feed_id,
                     "feed_name": feed_name,
                     "trigger": trigger,
-                    "error": str(e),
+                    "error": redaction.feed_error(e, feed_url),
                     "status_code": status_code,
                     "duration": round(duration, 2),
                 },
@@ -547,7 +553,7 @@ class FeedManager:
                 "feed_name": feed_name,
                 "status": "failed",
                 "trigger": trigger,
-                "error": str(e),
+                "error": redaction.feed_error(e, feed_url),
                 "duration": round(duration, 2),
             }
 

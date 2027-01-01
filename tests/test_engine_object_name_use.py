@@ -44,7 +44,7 @@ def test_pfsense_reads_and_writes_use_the_stored_name(tmp_path, monkeypatch):
     fake.rules = rules_page("Edge_List")
     fake.install(monkeypatch)
     device = {"hostname": "pfsense.invalid", "device_type": "pfsense", "web_username": "admin",
-              "web_password": "placeholder", "block_method": "floating_rule",
+              "web_password": "", "block_method": "floating_rule",
               "group_name": "Edge_List"}
 
     client = CLIENT_REGISTRY["pfsense"](device)

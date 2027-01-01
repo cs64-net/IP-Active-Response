@@ -2,13 +2,13 @@
 
 import logging
 
-from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
+from flask import Blueprint, flash, g, jsonify, redirect, render_template, request, url_for
 
 from auth import login_required
 from config import Config
 from database import get_db
 from routes.operation_routes import CATEGORIES, category_case, operation_summary
-from services import device_records, lockout, op_queue, paging, pending_work, settings
+from services import access_policy, device_records, lockout, op_queue, paging, pending_work, settings
 from services.device_manager import DeviceManager
 from services.honeypot_manager import ALERT_VIEW, BLOCKED_VIEW, HoneypotManager
 from services.status_monitor import StatusMonitor
@@ -165,16 +165,25 @@ def root():
 def index():
     """Render the dashboard with the first page of its data embedded."""
     db_path = Config.DATABASE_PATH
-    # Redirect to Devices page when no devices are registered (first-startup).
+    token_warnings = []
+    if access_policy.role_allows(g.get("role"), "honeypot.extend_token"):
+        try:
+            token_warnings = HoneypotManager(db_path=db_path).get_expiring_tokens()
+        except Exception as e:
+            logger.error("Error reading honeypot token expiry: %s", e)
+    # Redirect to Devices page when no devices are registered (first-startup),
+    # unless a token warning has to be seen here (Requirement 8.4).
     # On DB error, fall through to normal rendering (fail-open).
     try:
-        if not DeviceManager(db_path=db_path).get_all_devices():
+        # Only for a Role that can open the Devices page
+        if (access_policy.role_allows(g.get("role"), "devices.devices_page") and not token_warnings
+                and not DeviceManager(db_path=db_path).get_all_devices()):
             return redirect(url_for("devices.devices_page"))
         data = _dashboard_data(db_path, paging.parse({"page_size": "25"}, DASHBOARD_VIEW))
     except Exception as e:
         logger.error("Error loading the dashboard: %s", e)
         data = None  # the page then loads it from the API
-    return render_template("dashboard.html", data=data)
+    return render_template("dashboard.html", data=data, token_warnings=token_warnings)
 
 
 @dashboard_bp.route("/api/dashboard")

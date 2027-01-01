@@ -1,0 +1,16 @@
+{% extends "settings/_layout.html" %}
+
+{% block section %}
+<div class="card mb-4">
+    <div class="card-header fw-semibold"><i class="bi bi-bug me-2"></i>Honeypot server address</div>
+    <div class="card-body">
+        <p class="small text-muted">The address honeypots use to download their installer and send alerts. Set this if you reach this GUI through a proxy. Leave blank to use the address in your browser.</p>
+        <form method="POST" action="{{ url_for('settings.update_honeypot_server') }}" class="d-flex gap-2">
+            <input type="text" class="form-control" name="honeypot_server_url" aria-label="Honeypot server address" value="{{ settings.get('honeypot_server_url') or '' }}" placeholder="http://192.168.1.10:8000" style="max-width:26rem">
+            <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </form>
+    </div>
+</div>
+<p class="small text-muted">Block timeout, staleness threshold and SIEM forwarding are on the
+    <a href="{{ url_for('honeypot.index') }}#honeypot-settings-form">Honey Pot page</a>.</p>
+{% endblock %}

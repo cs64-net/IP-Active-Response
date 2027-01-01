@@ -113,3 +113,32 @@ def test_pages_draw_the_lists(client, rows, page, ids):
     for element_id in ids:
         assert f'id="{element_id}"' in html
     assert 'matching "</script>' not in html
+
+
+def test_feed_credentials_are_masked_and_survive_an_edit(client, rows):
+    secret = "https://user:hunter2@c.invalid/l?apikey=abc123&format=txt"
+    shown = "https://***@c.invalid/l?apikey=***&format=txt"
+    with get_db() as conn:
+        feed_id = conn.execute("INSERT INTO feeds (name, url) VALUES ('gamma', ?)",
+                               (secret,)).lastrowid
+    csrf = login(client)
+
+    def stored():
+        with get_db() as conn:
+            return tuple(conn.execute("SELECT name, url FROM feeds WHERE id = ?",
+                                      (feed_id,)).fetchone())
+
+    def edit(**fields):
+        client.post(f"/feeds/{feed_id}/edit", data={"csrf_token": csrf, **fields})
+
+    assert client.get("/api/feeds?search=gamma").get_json()["items"][0]["url"] == shown
+    # The search must not tell whether a guess at the credential is right
+    assert client.get("/api/feeds?search=hunter2").get_json()["total"] == 0
+    assert client.get("/api/feeds?search=abc123").get_json()["total"] == 0
+
+    edit(name="delta", url=shown)
+    assert stored() == ("delta", secret)
+    edit(name="delta", url=shown.replace("/l?", "/other?"))  # would store "***"
+    assert stored() == ("delta", secret)
+    edit(name="delta", url="https://d.invalid/new")
+    assert stored() == ("delta", "https://d.invalid/new")

@@ -18,6 +18,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 from database import get_db
 from services import clock, connectivity, settings
+from services.stored_secrets import SecretError
 
 logger = logging.getLogger(__name__)
 
@@ -195,8 +196,11 @@ class StatusMonitor:
                       and device.get("connection_protocol") == "https")
 
         if device_type in self.CLOUD_DEVICE_TYPES:
-            from services.push_orchestrator import CLIENT_REGISTRY
-            return CLIENT_REGISTRY[device_type](device).probe().reachable
+            from services.push_orchestrator import client_factory
+            try:
+                return client_factory(device_type, self.db_path)(device).probe().reachable
+            except SecretError:
+                return True  # as for a refused login: the device is not offline
         if device_type == "pfsense":
             url = hostname if hostname.startswith(("http://", "https://")) else f"https://{hostname}"
             return self._answers(f"{url.rstrip('/')}/index.php", device, timeout)

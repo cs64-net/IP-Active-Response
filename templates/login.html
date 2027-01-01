@@ -5,7 +5,7 @@
 {% block navbar %}{% endblock %}
 
 {% block extra_head %}
-<style>
+<style nonce="{{ csp_nonce() }}">
     body {
         background: #0a0c12;
         min-height: 100vh;
@@ -190,23 +190,27 @@
         display: none;
     }
     .login-error.visible { display: block; }
+
+    /* SSO as the primary sign-in: the local form is folded behind a small link */
+    .local-login > summary {
+        list-style: none;
+        cursor: pointer;
+        width: fit-content;
+        margin: 1.25rem auto 0;
+        font-size: 0.8rem;
+        text-decoration: underline;
+        color: rgba(255,255,255,0.65);
+    }
+    .local-login > summary::-webkit-details-marker { display: none; }
+    .local-login > summary:hover { color: #fff; }
+    .local-login[open] > summary { margin-bottom: 1rem; }
 </style>
 {% endblock %}
 
-{% block content %}
-<div class="login-bg"></div>
-<div class="row justify-content-center">
-    <div class="col-11 col-sm-9 col-md-7 col-lg-5 col-xl-4">
-        <div class="login-card p-4 p-md-5">
-            <div class="login-logo">
-                <img src="{{ url_for('static', filename='logo.svg') }}" alt="Cyber Membrane Suite" width="110" height="110">
-            </div>
-            <div class="text-center mb-0">
-                <div class="brand-title">IP Active Response</div>
-                <div class="brand-subtitle mt-1">Cyber Membrane Suite</div>
-            </div>
-            <div class="login-divider"></div>
+{% macro local_form() %}
             <form method="POST" action="{{ url_for('auth.login') }}">
+                {# Added here so that signing in also works without JavaScript #}
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <div class="form-floating mb-3">
                     <input type="text" class="form-control" id="username" name="username" placeholder="Username" required autocomplete="username">
                     <label for="username"><i class="bi bi-person me-1"></i>Username</label>
@@ -221,6 +225,43 @@
                     <span class="btn-spinner"></span>
                 </button>
             </form>
+{% endmacro %}
+
+{% block content %}
+<div class="login-bg"></div>
+<div class="row justify-content-center">
+    <div class="col-11 col-sm-9 col-md-7 col-lg-5 col-xl-4">
+        <div class="login-card p-4 p-md-5">
+            <div class="login-logo">
+                <img src="{{ url_for('static', filename='logo.svg') }}" alt="Cyber Membrane Suite" width="110" height="110">
+            </div>
+            <div class="text-center mb-0">
+                <div class="brand-title">IP Active Response</div>
+                <div class="brand-subtitle mt-1">Cyber Membrane Suite</div>
+            </div>
+            <div class="login-divider"></div>
+            {% if sso_primary %}
+            <div class="d-grid gap-3" id="sso-buttons">
+                {% for c in sso_connections %}
+                <a class="btn btn-primary btn-lg btn-login" href="{{ url_for('sso.start', connection_id=c.id) }}"><i class="bi bi-person-badge me-2"></i>Sign in with {{ c.name }}</a>
+                {% endfor %}
+            </div>
+            <details class="local-login" id="local-login"{% if local_open %} open{% endif %}>
+                <summary>Local login</summary>
+                {{ local_form() }}
+            </details>
+            {% else %}
+            {{ local_form() }}
+            {% if sso_connections %}
+            <div class="login-divider"></div>
+            {# Links, not forms: the CSP form-action rule would block the redirect to the provider #}
+            <div class="d-grid gap-2" id="sso-buttons">
+                {% for c in sso_connections %}
+                <a class="btn btn-outline-light" href="{{ url_for('sso.start', connection_id=c.id) }}"><i class="bi bi-person-badge me-2"></i>Sign in with {{ c.name }}</a>
+                {% endfor %}
+            </div>
+            {% endif %}
+            {% endif %}
         </div>
         <div class="login-footer" id="loginFooter">
             <i class="bi bi-shield-check me-1"></i>CYBER MEMBRANE SUITE
@@ -229,13 +270,15 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function() {
     var form = document.querySelector('.login-card form');
     var card = document.querySelector('.login-card');
     var btn = document.getElementById('loginBtn');
     var footer = document.getElementById('loginFooter');
     var errorEl = document.getElementById('loginError');
+    // With animations off there is nothing to wait for
+    var animate = document.documentElement.getAttribute('data-animations') === 'on';
 
     form.addEventListener('submit', function(e) {
         e.preventDefault();
@@ -252,7 +295,7 @@
         // Phase 2: Card border scan
         setTimeout(function() {
             card.classList.add('authenticating');
-        }, 200);
+        }, animate ? 200 : 0);
 
         // AJAX login
         var formData = new FormData(form);
@@ -264,7 +307,7 @@
         .then(function(resp) { return resp.json().then(function(data) { return { ok: resp.ok, data: data }; }); })
         .then(function(result) {
             // Wait for scan animation to finish (at least 1.2s from start)
-            var delay = Math.max(0, 1400 - 200);
+            var delay = animate ? 1200 : 0;
             setTimeout(function() {
                 if (result.data.success) {
                     // Success: show authenticated
@@ -277,12 +320,12 @@
                         card.classList.add('authenticated');
                         footer.style.transition = 'opacity 0.4s';
                         footer.style.opacity = '0';
-                    }, 400);
+                    }, animate ? 400 : 0);
 
                     // Redirect
                     setTimeout(function() {
                         window.location.href = result.data.redirect || '/dashboard';
-                    }, 800);
+                    }, animate ? 800 : 0);
                 } else {
                     // Failure: shake and show error
                     card.classList.remove('authenticating');

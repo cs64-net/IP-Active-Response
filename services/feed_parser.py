@@ -13,6 +13,7 @@ import time
 
 import requests
 
+from services import redaction
 from services.blocklist_service import BlocklistService
 from services.ip_validation import parse_network
 from services.url_guard import safe_get
@@ -53,26 +54,29 @@ class FeedParser:
             response = safe_get(bust_url, headers=headers, timeout=self.timeout)
             response.raise_for_status()
         except requests.exceptions.Timeout:
-            self.logger.error("Timeout fetching feed from %s", url)
+            self.logger.error("Timeout fetching feed from %s", redaction.feed_url(url))
             raise FeedFetchError(
                 f"Request timed out after {self.timeout}s fetching {url}"
             )
         except requests.exceptions.ConnectionError as exc:
-            self.logger.error("Connection error fetching feed from %s: %s", url, exc)
+            self.logger.error("Connection error fetching feed from %s: %s",
+                              redaction.feed_url(url), redaction.feed_error(exc, url))
             raise FeedFetchError(f"Connection error fetching {url}: {exc}")
         except requests.exceptions.HTTPError as exc:
             status_code = exc.response.status_code if exc.response is not None else None
             self.logger.error(
-                "HTTP %s error fetching feed from %s", status_code, url
+                "HTTP %s error fetching feed from %s", status_code, redaction.feed_url(url)
             )
             raise FeedFetchError(
                 f"HTTP {status_code} error fetching {url}", status_code=status_code
             )
         except requests.exceptions.RequestException as exc:
-            self.logger.error("Error fetching feed from %s: %s", url, exc)
+            self.logger.error("Error fetching feed from %s: %s",
+                              redaction.feed_url(url), redaction.feed_error(exc, url))
             raise FeedFetchError(f"Error fetching {url}: {exc}")
         except ValueError as exc:
-            self.logger.error("Refused to fetch feed %s: %s", url, exc)
+            self.logger.error("Refused to fetch feed %s: %s",
+                              redaction.feed_url(url), redaction.feed_error(exc, url))
             raise FeedFetchError(f"Refused to fetch {url}: {exc}")
 
         content = response.text

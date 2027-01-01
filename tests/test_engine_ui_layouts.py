@@ -30,7 +30,6 @@ IPS = [f"203.0.113.{n}/32" for n in range(1, 4)] + ["2001:db8:85a3:1234:5678:8a2
 def db(client, tmp_path, monkeypatch):
     login(client)  # in the app's database, before the test one replaces it
     with client.session_transaction() as session:  # no first-login popups
-        session.pop("must_change_password", None)
         session.pop("show_welcome", None)
     return make_db(tmp_path, monkeypatch)
 
@@ -210,7 +209,9 @@ def measure(url, profile, *extra):
     return json.loads(match[1].replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
 
 
-PAGES = ("/dashboard", "/operations", "/devices", "/settings", "/honeypot")
+PAGES = ("/dashboard", "/operations", "/devices",
+         "/settings/general", "/settings/engine", "/settings/security", "/settings/users",
+         "/settings/sso", "/settings/honeypot", "/settings/api", "/settings/api/docs", "/settings/account", "/honeypot")
 
 
 @pytest.mark.skipif(_browser() is None, reason="no Chromium-based browser installed")

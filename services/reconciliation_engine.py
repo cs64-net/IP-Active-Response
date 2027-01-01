@@ -9,10 +9,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from database import get_db
 from services import (
-    device_records, lockout, pending_work, route_tagging, seed_cleanup, settings)
+    device_records, lockout, pending_work, route_tagging, seed_cleanup, settings,
+    stored_secrets)
 from services.ip_validation import canonical_ip
 from services.push_orchestrator import (
-    CLIENT_REGISTRY, PushOrchestrator, device_lock, settle_removals)
+    PushOrchestrator, client_factory, device_lock, settle_removals)
 from services.rules_engine import _write_audit_log
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,8 @@ class ReconciliationEngine:
         """
         device_type = device.get("device_type")
         block_method = device.get("block_method")
+        if device_type in ("linux", "pfsense"):
+            device = stored_secrets.reveal(device, self.db_path)
 
         if device_type == "linux" and block_method == "null_route":
             from clients.linux_client import LinuxClient
@@ -290,8 +293,8 @@ class ReconciliationEngine:
                 with get_db(self.db_path) as conn:
                     skips = lockout.has_skips(conn, device["id"])
                 if skips:
-                    lockout.refresh(self.db_path, device, CLIENT_REGISTRY.get(
-                        device["device_type"]))
+                    lockout.refresh(self.db_path, device, client_factory(
+                        device["device_type"], self.db_path))
             # A readable device gets removals only after it has been read
             removals = (device["device_type"] not in seed_cleanup.READABLE
                         or (failure is None and bool(check or actual is not None)))

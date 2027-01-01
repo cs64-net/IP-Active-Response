@@ -309,10 +309,7 @@ def test_pfsense_removal_of_nothing_deletes_the_record(db, monkeypatch, aliases)
             return _Response(reply) if fake is routes else reply
 
     monkeypatch.setattr(pfsense_client.requests, "Session", Session)
-    device_id = add_device(db, "pfsense")
-    with get_db(db) as conn:
-        conn.execute("UPDATE managed_devices SET web_username = 'admin', web_password = ?",
-                     (routes.password,))
+    device_id = add_device(db, "pfsense", web_username="admin", web_password=routes.password)
     seed(db, device_id, methods=["null_route", "floating_rule"])
     row_id = queue(db, device_id, "remove")
     dispatch(db)

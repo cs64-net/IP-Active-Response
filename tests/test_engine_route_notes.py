@@ -24,7 +24,7 @@ def noted(client, tmp_path, monkeypatch):
     db_path = make_db(tmp_path, monkeypatch)
     fleet = FakeFleet().install(monkeypatch)
     with get_db(db_path) as conn:
-        conn.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)",
+        conn.execute("INSERT INTO users (username, password_hash, role) VALUES (?, ?, 'admin')",
                      ("analyst", hash_password(PASSWORD)))
     device = fleet.device(add_device(db_path))
 

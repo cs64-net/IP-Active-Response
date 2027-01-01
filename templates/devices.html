@@ -2,7 +2,7 @@
 {% block title %}Devices — IP Active Response{% endblock %}
 
 {% block extra_head %}
-<style>
+<style nonce="{{ csp_nonce() }}">
     .device-card {
         border-radius: 1rem;
         border: 1px solid rgba(255,255,255,0.06);
@@ -246,6 +246,9 @@
             <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>IP sets: <code>{{ device.ipv4_group_name or (device.cloud_resource_id ~ '-ipv4') }}</code> (IPv4) and <code>{{ device.ipv6_group_name or (device.cloud_resource_id ~ '-ipv6') }}</code> (IPv6)</div>
             {% endif %}
 
+            {% if device.unreadable %}
+            <div class="alert alert-danger small py-2 mb-2">The stored {{ device.unreadable | join(', ') }} cannot be decrypted. Edit the device and enter it again.</div>
+            {% endif %}
             {% if device.old_object_name %}
             <div class="alert alert-warning small py-2 mb-2">
                 Name change incomplete. The old object <code>{{ device.old_object_name }}</code> still receives blocks.
@@ -591,7 +594,7 @@
                     <div id="wiz-fortinet-fields" style="display:none">
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Connection Protocol</label>
-                            <select class="form-select" id="wiz-fortinet-protocol" onchange="toggleFortinetProtocol()">
+                            <select class="form-select" id="wiz-fortinet-protocol">
                                 <option value="https" selected>HTTPS (API Key)</option>
                                 <option value="ssh">SSH</option>
                             </select>
@@ -634,7 +637,7 @@
                     <div id="wiz-palo_alto-fields" style="display:none">
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Connection Protocol</label>
-                            <select class="form-select" id="wiz-palo_alto-protocol" onchange="togglePaloAltoProtocol()">
+                            <select class="form-select" id="wiz-palo_alto-protocol">
                                 <option value="https" selected>HTTPS (API Key)</option>
                                 <option value="ssh">SSH</option>
                             </select>
@@ -1079,6 +1082,10 @@
                         </select>
                     </div>
                     <div class="mb-3">
+                        <label class="form-label small fw-semibold">API Key (HTTPS)</label>
+                        <input type="password" class="form-control" name="api_key" placeholder="Leave blank to keep current">
+                    </div>
+                    <div class="mb-3">
                         <label class="form-label small fw-semibold">SSH Port</label>
                         <input type="number" class="form-control" name="ssh_port" value="{{ device.ssh_port or 22 }}">
                     </div>
@@ -1121,6 +1128,14 @@
                             <label class="form-label small fw-semibold">Secret Access Key</label>
                             <input type="password" class="form-control" name="edit_aws_waf_secret_key" placeholder="Leave blank to keep current">
                         </div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold">IP Set Scope</label>
+                        <select class="form-select" name="edit_aws_waf_ip_set_scope">
+                            <option value="">Keep current</option>
+                            <option value="REGIONAL">REGIONAL</option>
+                            <option value="CLOUDFRONT">CLOUDFRONT</option>
+                        </select>
                     </div>
                     <div class="row g-3">
                         <div class="col-md-6 mb-3">
@@ -1330,7 +1345,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function() {
     // === Add Device Wizard ===
     var wizStep = 1;
@@ -2138,9 +2153,12 @@
         document.getElementById('wiz-palo_alto-ssh-fields').style.display = protocol === 'ssh' ? '' : 'none';
     };
 
+    document.getElementById('wiz-fortinet-protocol').addEventListener('change', window.toggleFortinetProtocol);
+    document.getElementById('wiz-palo_alto-protocol').addEventListener('change', window.togglePaloAltoProtocol);
+
 })();
 </script>
-<script>
+<script nonce="{{ csp_nonce() }}">
 // Device status list, one request in flight at a time
 (function() {
     var holder = document.getElementById('deviceStatusList');

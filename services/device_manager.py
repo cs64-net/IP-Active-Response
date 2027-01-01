@@ -6,7 +6,7 @@ import sqlite3
 from typing import Dict, List, Optional
 
 from database import get_db
-from services import object_names, object_rename
+from services import object_names, object_rename, stored_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -22,12 +22,37 @@ CLOUD_CREDENTIAL_KEYS = {
     "oci_nsg": ("tenancy_ocid", "user_ocid", "api_key_pem", "fingerprint"),
 }
 
+# HTTPS devices whose API key the Edit Device form can replace
+API_KEY_TYPES = ("fortinet", "palo_alto")
+
 
 class DeviceManager:
     """CRUD operations for managed pfSense and Linux devices."""
 
     def __init__(self, db_path=None):
         self.db_path = db_path
+
+    def _insert(self, conn, **columns):
+        """Insert a device and return its row.
+
+        A secret is bound to the row id, so the row is inserted without its
+        secrets and they are stored encrypted in the same transaction. Plain
+        values are never written.
+        """
+        secrets = {c: columns.pop(c) for c in stored_secrets.DEVICE_LABELS if c in columns}
+        device_id = conn.execute(
+            f"INSERT INTO managed_devices ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            list(columns.values()),
+        ).lastrowid
+        if secrets:
+            sealed = stored_secrets.seal_device(
+                secrets, device_id, columns["device_type"], self.db_path)
+            conn.execute(
+                f"UPDATE managed_devices SET {', '.join(f'{c} = ?' for c in sealed)} "
+                "WHERE id = ?", [*sealed.values(), device_id])
+        return conn.execute(
+            "SELECT * FROM managed_devices WHERE id = ?", (device_id,)).fetchone()
 
     def add_pfsense(self, hostname: str, username: str, password: str,
                     block_method: str, friendly_name: str = "",
@@ -59,16 +84,10 @@ class DeviceManager:
             if existing:
                 raise ValueError(f"A pfSense device with hostname '{hostname}' already exists.")
 
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, web_username, web_password, block_method, friendly_name,
-                    group_name)
-                   VALUES (?, 'pfsense', ?, ?, ?, ?, ?)""",
-                (hostname, username, password, block_method, friendly_name, group_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname, device_type="pfsense",
+                web_username=username, web_password=password, block_method=block_method,
+                friendly_name=friendly_name, group_name=group_name)
             return dict(row)
 
     def add_linux(self, hostname: str, port: int, username: str,
@@ -100,15 +119,11 @@ class DeviceManager:
             if existing:
                 raise ValueError(f"A Linux device with hostname '{hostname}' already exists.")
 
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, ssh_port, ssh_username, ssh_password, ssh_key_path, friendly_name, ssh_key, sudo_password)
-                   VALUES (?, 'linux', 'null_route', ?, ?, ?, ?, ?, ?, ?)""",
-                (hostname, port, username, password, key_path, friendly_name, ssh_key, sudo_password),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname, device_type="linux",
+                block_method="null_route", ssh_port=port, ssh_username=username,
+                ssh_password=password, ssh_key_path=key_path, friendly_name=friendly_name,
+                ssh_key=ssh_key, sudo_password=sudo_password)
             return dict(row)
 
     def add_cisco_ios(self, hostname: str, port: int, username: str,
@@ -153,16 +168,11 @@ class DeviceManager:
             if existing:
                 raise ValueError(f"A cisco_ios device with hostname '{hostname}' already exists.")
 
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, ssh_port, ssh_username, ssh_password,
-                    enable_password, group_name, friendly_name)
-                   VALUES (?, 'cisco_ios', 'alias_only', ?, ?, ?, ?, ?, ?)""",
-                (hostname, port, username, password, enable_password, acl_name, friendly_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname,
+                device_type="cisco_ios", block_method="alias_only", ssh_port=port,
+                ssh_username=username, ssh_password=password, enable_password=enable_password,
+                group_name=acl_name, friendly_name=friendly_name)
             return dict(row)
 
     def add_cisco_asa(self, hostname: str, port: int, username: str,
@@ -207,16 +217,11 @@ class DeviceManager:
             if existing:
                 raise ValueError(f"A cisco_asa device with hostname '{hostname}' already exists.")
 
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, ssh_port, ssh_username, ssh_password,
-                    enable_password, group_name, friendly_name)
-                   VALUES (?, 'cisco_asa', 'alias_only', ?, ?, ?, ?, ?, ?)""",
-                (hostname, port, username, password, enable_password, object_group_name, friendly_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname,
+                device_type="cisco_asa", block_method="alias_only", ssh_port=port,
+                ssh_username=username, ssh_password=password, enable_password=enable_password,
+                group_name=object_group_name, friendly_name=friendly_name)
             return dict(row)
 
     def add_fortinet(self, hostname: str, port: int = 22, username: str = "",
@@ -272,17 +277,12 @@ class DeviceManager:
             if connection_protocol == "https":
                 cloud_credentials = json.dumps({"api_key": api_key})
 
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, ssh_port, ssh_username, ssh_password,
-                    group_name, friendly_name, connection_protocol, api_port, cloud_credentials)
-                   VALUES (?, 'fortinet', 'alias_only', ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (hostname, port, username, password, address_group_name,
-                 friendly_name, connection_protocol, api_port, cloud_credentials),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname, device_type="fortinet",
+                block_method="alias_only", ssh_port=port, ssh_username=username,
+                ssh_password=password, group_name=address_group_name,
+                friendly_name=friendly_name, connection_protocol=connection_protocol,
+                api_port=api_port, cloud_credentials=cloud_credentials)
             return dict(row)
 
     def add_palo_alto(self, hostname: str, port: int = 22, username: str = "",
@@ -338,17 +338,12 @@ class DeviceManager:
             if connection_protocol == "https":
                 cloud_credentials = json.dumps({"api_key": api_key})
 
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, ssh_port, ssh_username, ssh_password,
-                    group_name, friendly_name, connection_protocol, api_port, cloud_credentials)
-                   VALUES (?, 'palo_alto', 'alias_only', ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (hostname, port, username, password, address_group_name,
-                 friendly_name, connection_protocol, api_port, cloud_credentials),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname,
+                device_type="palo_alto", block_method="alias_only", ssh_port=port,
+                ssh_username=username, ssh_password=password, group_name=address_group_name,
+                friendly_name=friendly_name, connection_protocol=connection_protocol,
+                api_port=api_port, cloud_credentials=cloud_credentials)
             return dict(row)
 
     def add_unifi(self, hostname: str, api_port: int, username: str,
@@ -390,16 +385,10 @@ class DeviceManager:
             if existing:
                 raise ValueError(f"A unifi device with hostname '{hostname}' already exists.")
 
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, ssh_username, ssh_password,
-                    api_port, group_name, friendly_name)
-                   VALUES (?, 'unifi', 'alias_only', ?, ?, ?, ?, ?)""",
-                (hostname, username, password, api_port, network_list_name, friendly_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname, device_type="unifi",
+                block_method="alias_only", ssh_username=username, ssh_password=password,
+                api_port=api_port, group_name=network_list_name, friendly_name=friendly_name)
             return dict(row)
 
 
@@ -457,18 +446,11 @@ class DeviceManager:
 
             creds = json.dumps({"access_key": access_key, "secret_key": secret_key,
                                 "ip_set_scope": ip_set_scope})
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, cloud_credentials,
-                    cloud_region, cloud_resource_id, friendly_name,
-                    ipv4_group_name, ipv6_group_name)
-                   VALUES (?, 'aws_waf', 'cloud_api', ?, ?, ?, ?, ?, ?)""",
-                (hostname, creds, region, ip_set_name, friendly_name,
-                 ipv4_name, ipv6_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname, device_type="aws_waf",
+                block_method="cloud_api", cloud_credentials=creds, cloud_region=region,
+                cloud_resource_id=ip_set_name, friendly_name=friendly_name,
+                ipv4_group_name=ipv4_name, ipv6_group_name=ipv6_name)
             logger.info("Added aws_waf device '%s' — this device type is in Alpha status.", hostname)
             return dict(row)
 
@@ -514,16 +496,10 @@ class DeviceManager:
                                 "client_secret": client_secret,
                                 "subscription_id": subscription_id,
                                 "resource_group": resource_group})
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, cloud_credentials,
-                    cloud_region, cloud_resource_id, friendly_name)
-                   VALUES (?, 'azure_nsg', 'cloud_api', ?, '', ?, ?)""",
-                (hostname, creds, nsg_name, friendly_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname,
+                device_type="azure_nsg", block_method="cloud_api", cloud_credentials=creds,
+                cloud_region="", cloud_resource_id=nsg_name, friendly_name=friendly_name)
             logger.info("Added azure_nsg device '%s' — this device type is in Alpha status.", hostname)
             return dict(row)
 
@@ -562,16 +538,10 @@ class DeviceManager:
 
             creds = json.dumps({"service_account_json": service_account_json,
                                 "network_name": network_name})
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, cloud_credentials,
-                    cloud_region, cloud_resource_id, friendly_name)
-                   VALUES (?, 'gcp_firewall', 'cloud_api', ?, '', ?, ?)""",
-                (hostname, creds, project_id, friendly_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname,
+                device_type="gcp_firewall", block_method="cloud_api", cloud_credentials=creds,
+                cloud_region="", cloud_resource_id=project_id, friendly_name=friendly_name)
             logger.info("Added gcp_firewall device '%s' — this device type is in Alpha status.", hostname)
             return dict(row)
 
@@ -614,16 +584,10 @@ class DeviceManager:
 
             creds = json.dumps({"tenancy_ocid": tenancy_ocid, "user_ocid": user_ocid,
                                 "api_key_pem": api_key_pem, "fingerprint": fingerprint})
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, cloud_credentials,
-                    cloud_region, cloud_resource_id, friendly_name)
-                   VALUES (?, 'oci_nsg', 'cloud_api', ?, ?, ?, ?)""",
-                (hostname, creds, region, nsg_ocid, friendly_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname, device_type="oci_nsg",
+                block_method="cloud_api", cloud_credentials=creds, cloud_region=region,
+                cloud_resource_id=nsg_ocid, friendly_name=friendly_name)
             logger.info("Added oci_nsg device '%s' — this device type is in Alpha status.", hostname)
             return dict(row)
 
@@ -671,16 +635,11 @@ class DeviceManager:
             if existing:
                 raise ValueError(f"A juniper_srx device with hostname '{hostname}' already exists.")
 
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, ssh_port, ssh_username, ssh_password,
-                    group_name, friendly_name)
-                   VALUES (?, 'juniper_srx', ?, ?, ?, ?, ?, ?)""",
-                (hostname, block_method, port, username, password, address_group_name, friendly_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname,
+                device_type="juniper_srx", block_method=block_method, ssh_port=port,
+                ssh_username=username, ssh_password=password, group_name=address_group_name,
+                friendly_name=friendly_name)
             return dict(row)
 
     def add_juniper_mx(self, hostname: str, port: int, username: str,
@@ -727,16 +686,11 @@ class DeviceManager:
             if existing:
                 raise ValueError(f"A juniper_mx device with hostname '{hostname}' already exists.")
 
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, ssh_port, ssh_username, ssh_password,
-                    group_name, friendly_name)
-                   VALUES (?, 'juniper_mx', ?, ?, ?, ?, ?, ?)""",
-                (hostname, block_method, port, username, password, address_group_name, friendly_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname,
+                device_type="juniper_mx", block_method=block_method, ssh_port=port,
+                ssh_username=username, ssh_password=password, group_name=address_group_name,
+                friendly_name=friendly_name)
             return dict(row)
 
     def add_checkpoint(self, hostname: str, api_port: int = 443,
@@ -781,16 +735,11 @@ class DeviceManager:
                 raise ValueError(f"A checkpoint device with hostname '{hostname}' already exists.")
 
             cloud_creds = json.dumps({"domain": domain}) if domain else ""
-            conn.execute(
-                """INSERT INTO managed_devices
-                   (hostname, device_type, block_method, ssh_username, ssh_password,
-                    api_port, group_name, cloud_credentials, friendly_name)
-                   VALUES (?, 'checkpoint', 'alias_only', ?, ?, ?, ?, ?, ?)""",
-                (hostname, username, password, api_port, object_group_name, cloud_creds, friendly_name),
-            )
-            row = conn.execute(
-                "SELECT * FROM managed_devices WHERE id = last_insert_rowid()"
-            ).fetchone()
+            row = self._insert(
+                conn, hostname=hostname,
+                device_type="checkpoint", block_method="alias_only", ssh_username=username,
+                ssh_password=password, api_port=api_port, group_name=object_group_name,
+                cloud_credentials=cloud_creds, friendly_name=friendly_name)
             return dict(row)
 
 
@@ -842,16 +791,19 @@ class DeviceManager:
         if renamed and not kwargs:
             kwargs = {"group_name": self._stored(device_id)["group_name"]}
 
-        set_clause = ", ".join(f"{k} = ?" for k in kwargs)
-        values = list(kwargs.values()) + [device_id]
-
         with get_db(self.db_path) as conn:
-            cursor = conn.execute(
-                f"UPDATE managed_devices SET {set_clause} WHERE id = ?",
-                values,
-            )
-            if cursor.rowcount == 0:
+            device = conn.execute(
+                "SELECT device_type FROM managed_devices WHERE id = ?", (device_id,)
+            ).fetchone()
+            if device is None:
                 raise ValueError(f"Device with id {device_id} not found.")
+            sealed = stored_secrets.seal_device(
+                kwargs, device_id, device["device_type"], self.db_path)
+            set_clause = ", ".join(f"{k} = ?" for k in sealed)
+            conn.execute(
+                f"UPDATE managed_devices SET {set_clause} WHERE id = ?",
+                [*sealed.values(), device_id],
+            )
 
             row = conn.execute(
                 "SELECT * FROM managed_devices WHERE id = ?", (device_id,)
@@ -863,19 +815,36 @@ class DeviceManager:
         return updated
 
     def merge_cloud_credentials(self, device_id: int, changes: Dict) -> Optional[str]:
-        """Return a cloud device's credentials JSON with *changes* applied.
+        """Return a device's credentials JSON with *changes* applied, in clear.
 
         Blank values keep what is stored. Returns None if every value is blank.
         The values are secrets: never log the arguments or the result.
+
+        Raises:
+            ValueError: If the stored credentials cannot be decrypted and
+                *changes* does not replace all of them.
         """
         device = self._stored(device_id)
-        allowed = CLOUD_CREDENTIAL_KEYS[device["device_type"]]
+        kind = device["device_type"]
+        required = ("api_key",) if kind in API_KEY_TYPES else CLOUD_CREDENTIAL_KEYS[kind]
+        if kind == "aws_waf":  # not on the form normally, but lost with the rest
+            required = (*required, "ip_set_scope")
+        allowed = required
         # A browser sends the line breaks of a pasted key as CRLF
         changes = {k: v.replace("\r\n", "\n").strip()
                    for k, v in changes.items() if k in allowed and v.strip()}
         if not changes:
             return None
-        return json.dumps({**json.loads(device["cloud_credentials"] or "{}"), **changes})
+        try:
+            current = json.loads(stored_secrets.open_device_value(
+                device, "cloud_credentials", self.db_path) or "{}")
+        except stored_secrets.SecretError:
+            missing = [k for k in required if k not in changes]
+            if missing:
+                raise ValueError("The stored credentials cannot be decrypted. Enter all "
+                                 f"of them again; missing: {', '.join(missing)}.") from None
+            current = {}
+        return json.dumps({**current, **changes})
 
     def _stored(self, device_id: int) -> Dict:
         with get_db(self.db_path) as conn:
@@ -940,7 +909,10 @@ class DeviceManager:
             return
         merged = {**dict(device), **fields}
         if protocol == "https":
-            if not json.loads(merged["cloud_credentials"] or "{}").get("api_key"):
+            # A value from the form is in clear; the stored one is not
+            credentials = fields.get("cloud_credentials") or stored_secrets.open_device_value(
+                dict(device), "cloud_credentials", self.db_path)
+            if not json.loads(credentials or "{}").get("api_key"):
                 raise ValueError("HTTPS needs an API key and this device has none. "
                                  "Remove the device and add it again with HTTPS.")
         elif not (merged["ssh_username"] and merged["ssh_password"]):
@@ -1005,6 +977,7 @@ class DeviceManager:
 
         Errors are propagated to the caller for logging.
         """
+        device = stored_secrets.reveal(device, self.db_path)
         device_type = device.get("device_type", "")
         creds = json.loads(device.get("cloud_credentials", "{}"))
 

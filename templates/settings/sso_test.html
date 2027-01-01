@@ -1,0 +1,27 @@
+{% extends "settings/_layout.html" %}
+
+{% block section %}
+<div class="card settings-card mb-4">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-check2-circle me-2"></i>Test sign-in: {{ connection.name }}</h5>
+    </div>
+    <div class="card-body">
+        <p class="small text-muted">The response passed validation. No session or account was created.</p>
+        <dl class="row mb-3" id="sso-test-result">
+            <dt class="col-sm-3">Subject</dt><dd class="col-sm-9 text-break">{{ identity.subject }}</dd>
+            <dt class="col-sm-3">Name</dt><dd class="col-sm-9 text-break">{{ identity.name or 'Not received' }}</dd>
+            <dt class="col-sm-3">Email</dt><dd class="col-sm-9 text-break">{{ identity.email or 'Not received' }}</dd>
+            <dt class="col-sm-3">Group claim</dt><dd class="col-sm-9 text-break"><code>{{ connection.group_claim }}</code></dd>
+            <dt class="col-sm-3">Groups</dt>
+            <dd class="col-sm-9 text-break">
+                {% for group in identity.groups %}<div><code>{{ group }}</code></div>
+                {% else %}{{ 'No group values received' if mapped else 'None. Groups are not requested while no groups are mapped.' }}{% endfor %}
+            </dd>
+            <dt class="col-sm-3">Resulting access</dt>
+            <dd class="col-sm-9"><strong>{{ access }}</strong> ({{ 'from the group mappings' if mapped else 'default access' }})</dd>
+        </dl>
+        {% if everyone_admin_warning %}<div class="alert alert-warning small" role="alert">{{ everyone_admin_warning }}</div>{% endif %}
+        <a class="btn btn-secondary btn-sm" href="{{ url_for('settings.section', section='sso') }}">Back to Single sign-on</a>
+    </div>
+</div>
+{% endblock %}

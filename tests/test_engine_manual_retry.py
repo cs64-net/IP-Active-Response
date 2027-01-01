@@ -130,7 +130,7 @@ def test_retry_needs_a_login_and_reports_counts(client):
     client.environ_base["HTTP_X_CSRF_TOKEN"] = login(client)
     response = client.post("/api/retry", json={"scope": "operation", "operation_id": "none"})
     assert response.get_json()["queued"] == 0 and response.get_json()["skipped"] == 0
-    assert "Retry all failures" in client.get("/settings").get_data(as_text=True)
+    assert "Retry all failures" in client.get("/settings/engine").get_data(as_text=True)
 
 
 def test_e50_changed_credentials_retry_auth_and_config_failures(web):

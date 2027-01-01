@@ -42,8 +42,8 @@ def engine_app(tmp_path, monkeypatch):
     application = app_module.create_app()
     with get_db(db_path) as conn:
         conn.execute(
-            "INSERT INTO api_keys (name, key_hash, key_prefix, created_by) "
-            "VALUES ('smoke', ?, 'placeh...', 'tester')",
+            "INSERT INTO api_keys (name, key_hash, key_prefix, created_by, permissions, expires_at) "
+            "VALUES ('smoke', ?, 'placeh...', 'tester', 'view,add_ips,delete_ips', '9999-12-31 00:00:00')",
             (hashlib.sha256(API_KEY.encode()).hexdigest(),),
         )
     yield application, db_path, fleet

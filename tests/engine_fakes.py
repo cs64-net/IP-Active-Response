@@ -15,7 +15,7 @@ import threading
 from clients.base_client import BaseDeviceClient
 from config import Config
 from database import get_db, init_db
-from services import push_orchestrator
+from services import push_orchestrator, stored_secrets
 
 # How long a held device call waits before it fails, so a test cannot hang
 HOLD_TIMEOUT = 10
@@ -125,7 +125,27 @@ def add_device(db_path, device_type="linux", **columns) -> int:
             f"VALUES ({', '.join('?' for _ in values)})",
             list(values.values()),
         )
-        return cursor.lastrowid
+        device_id = cursor.lastrowid
+        # Credentials are stored as the application stores them
+        secrets = {c: v for c, v in values.items() if c in stored_secrets.DEVICE_LABELS}
+        if secrets:
+            sealed = stored_secrets.seal_device(secrets, device_id, device_type, db_path)
+            conn.execute(
+                f"UPDATE managed_devices SET {', '.join(f'{c} = ?' for c in sealed)} "
+                "WHERE id = ?", [*sealed.values(), device_id])
+        return device_id
+
+
+def set_web_password(db_path, password, device_id=None):
+    """Give one pfSense device, or every one, the login *password*."""
+    with get_db(db_path) as conn:
+        ids = [device_id] if device_id else [row["id"] for row in conn.execute(
+            "SELECT id FROM managed_devices WHERE device_type = 'pfsense'")]
+        for each in ids:
+            sealed = stored_secrets.seal_device(
+                {"web_password": password}, each, "pfsense", db_path)["web_password"]
+            conn.execute("UPDATE managed_devices SET web_username = 'admin', web_password = ? "
+                         "WHERE id = ?", (sealed, each))
 
 
 def query(db_path, sql, params=()):

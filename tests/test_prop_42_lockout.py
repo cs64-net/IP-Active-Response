@@ -16,12 +16,11 @@ from hypothesis import strategies as st
 
 from clients.base_client import ProbeResult
 from clients.errors import DeviceError
-from conftest import app_password_hash
+from conftest import sign_in_session
 from database import get_db
 from engine_fakes import FakeDeviceClient, FakeFleet, add_device
 from engine_model import temp_db
 from routes import settings_routes
-from security import password_fingerprint
 from services import lockout, manual_retry, pending_work, push_orchestrator
 from services.device_manager import DeviceManager
 from services.push_orchestrator import PushOrchestrator
@@ -248,8 +247,8 @@ def test_prop_42_whole_object_writes(app, path, listed, management, gateway):
         else:
             client = app.test_client()
             with client.session_transaction() as session:
-                session["user"], session["_csrf"] = "analyst", "token"
-                session["pwf"] = password_fingerprint(app_password_hash())
+                sign_in_session(session)
+                session["_csrf"] = "token"
             response = client.post(f"/settings/{path}/{device_id}", json=body,
                                    headers={"X-CSRF-Token": "token"})
             assert response.status_code == 200 and response.get_json()["success"]

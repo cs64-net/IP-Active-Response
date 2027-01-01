@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from hypothesis import HealthCheck, event, given, settings
+from hypothesis import HealthCheck, event, example, given, settings
 from hypothesis import strategies as st
 
 from clock_fake import FakeClock
@@ -176,7 +176,7 @@ def expected_calls(rows, device_type, listed):
 
     Upgrade seeding names both pfSense block methods, so a remove is made once
     per method until the record is gone. An add after that records only the
-    current method.
+    current method, so later removes of that IP are made once.
     """
     calls = []
     removed = set()  # pfSense IPs whose seeded record is gone
@@ -193,9 +193,7 @@ def expected_calls(rows, device_type, listed):
                 calls.append((row["action"], send))
                 if device_type != "pfsense":
                     continue
-                if row["action"] == "add":
-                    removed.difference_update(send)
-                else:
+                if row["action"] == "remove":
                     seeded = [ip for ip in send if ip not in removed]
                     if seeded:  # the second method
                         calls.append(("remove", seeded))
@@ -203,10 +201,53 @@ def expected_calls(rows, device_type, listed):
     return calls
 
 
+def _remove_row(n, source, status, **fields):
+    return {"id": n, "operation_id": f"op-{n}", "device_id": 1, "action": "remove",
+            "ip_addresses": json.dumps([LISTED[0]]), "status": status, "attempt_count": 0,
+            "max_attempts": 3, "created_at": "2024-01-01 00:00:00", "source": source, **fields}
+
+
+# An ordinary removal clears the last record that a failed cleanup was waiting for
+CLEARED_CLEANUP = ({
+    "users": [{"username": Config.DEFAULT_ADMIN_USER, "password_hash": "placeholder"}],
+    "app_settings": [{"id": 1}],
+    "managed_devices": [{"id": 1, "hostname": "d1.invalid", "device_type": "cisco_ios",
+                         "block_method": "null_route", "status": "online",
+                         "friendly_name": "", "group_name": "SOC_BLOCKLIST",
+                         "verify_identity": 0}],
+    "block_entries": [], "push_statuses": [],
+    "operation_queue": [
+        _remove_row(1, "api", "pending"),
+        _remove_row(2, "decommission", "failed", attempt_count=3,
+                    next_retry_at="2024-03-01 00:00:00",
+                    error_message="Authentication failed")],
+}, ["pending", "exhausted"])
+
+
+def _row(n, action, source, created):
+    return {**_remove_row(n, source, "pending", created_at=created), "action": action}
+
+
+# An add after a pfSense removal records one method, so the next removal is sent once
+ADD_BETWEEN_REMOVALS = ({
+    **CLEARED_CLEANUP[0],
+    "managed_devices": [{**CLEARED_CLEANUP[0]["managed_devices"][0], "device_type": "pfsense"}],
+    "block_entries": [{"id": 1, "ip_address": LISTED[0], "added_by": "admin",
+                       "added_at": "2024-01-01 00:00:00", "note": ""}],
+    "operation_queue": [
+        _row(1, "add", "api", "2024-01-01 00:00:00"),
+        _row(2, "remove", "decommission", "2024-01-01 00:00:00"),
+        _row(3, "remove", "decommission", "2024-01-02 00:00:00"),
+        _row(4, "add", "api", "2024-01-01 00:00:00")],
+}, ["pending"] * 4)
+
+
 # Feature: engine-scale-review, Property 18: Upgrade loses nothing
 @settings(max_examples=150, deadline=None,
           suppress_health_check=[HealthCheck.too_slow, HealthCheck.large_base_example])
 @given(database=old_databases(), runs=st.integers(1, 2))
+@example(database=CLEARED_CLEANUP, runs=1)
+@example(database=ADD_BETWEEN_REMOVALS, runs=1)
 def test_prop_18_upgrade_loses_nothing(database, runs):
     """**Validates: Requirements 2.6, 2.7, 2.8**"""
     tables, states = database
@@ -274,12 +315,14 @@ def test_prop_18_upgrade_loses_nothing(database, runs):
                 assert getattr(fleet.device(device_id), "tagged", []) == recorded
 
             if device_id not in remaining_devices:
-                # Only a finished cleanup may take a device and its rows away
+                # A device goes only with its rows once nothing is left to remove
                 event("decommissioned device deleted")
                 cleanup = [r for r, s in zip(tables["operation_queue"], states)
                            if r["device_id"] == device_id and r["source"] == "decommission"]
                 latest = max(cleanup, key=lambda r: r["id"])
-                assert cleaning or latest["status"] == "completed" or latest in mine
+                removed = {ip for action, sent in calls if action == "remove" for ip in sent}
+                assert (cleaning or latest["status"] == "completed" or latest in mine
+                        or set(json.loads(latest["ip_addresses"])) <= removed)
                 continue
             for row, state in zip(tables["operation_queue"], states):
                 if row["device_id"] != device_id:

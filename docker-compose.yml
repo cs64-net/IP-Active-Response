@@ -8,6 +8,8 @@ services:
       - soc-data:/data
     environment:
       - SECRET_KEY=${SECRET_KEY:-}
+      # First start of a new installation only; empty prints a one-time password
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - DATABASE_PATH=/data/soc_ip_blocker.db
     restart: unless-stopped
 

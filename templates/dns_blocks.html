@@ -2,7 +2,7 @@
 {% block title %}DNS Blocks — IP Active Response{% endblock %}
 
 {% block extra_head %}
-<style>
+<style nonce="{{ csp_nonce() }}">
     .dns-blocks-card {
         border-radius: 1rem;
         border: 1px solid rgba(255,255,255,0.06);
@@ -105,7 +105,7 @@
 {% endblock %}
 
 {% block content %}
-<h1 class="page-title">DNS / Geo Blocks</h1>
+<h1 class="page-title">{{ 'DNS / Geo Blocks' if can('geo_blocks.enable') else 'DNS Blocks' }}</h1>
 <!-- Add DNS Block Entry Form -->
 <div class="card dns-blocks-card mb-4">
     <div class="card-header">
@@ -239,7 +239,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function() {
     var entries = {};
 
@@ -343,7 +343,7 @@
 <!-- ═══════════════════════════════════════════════════════════════════════ -->
 <!-- Geo Blocking Section                                                   -->
 <!-- ═══════════════════════════════════════════════════════════════════════ -->
-{% if countries is defined and countries %}
+{% if countries is defined and countries and can('geo_blocks.enable') %}
 <div class="mt-5" id="geo-blocking-section">
     <!-- Section Header -->
     <div class="geo-section-header">
@@ -466,8 +466,8 @@
 {% endblock %}
 
 {% block extra_scripts %}
-{% if countries is defined and countries %}
-<script>
+{% if countries is defined and countries and can('geo_blocks.enable') %}
+<script nonce="{{ csp_nonce() }}">
 (function() {
     // --- Search filter ---
     var searchInput = document.getElementById('geo-search');

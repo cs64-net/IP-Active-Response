@@ -10,8 +10,8 @@ from auth import login_required
 from config import Config
 from database import get_db
 from services import (connectivity, lockout, manual_retry, object_names,
-                      object_rename, paging, pending_work, settings)
-from services.device_manager import DeviceManager, CLOUD_CREDENTIAL_KEYS
+                      object_rename, paging, pending_work, settings, stored_secrets)
+from services.device_manager import API_KEY_TYPES, DeviceManager, CLOUD_CREDENTIAL_KEYS
 from services.rules_engine import RulesEngine
 
 logger = logging.getLogger(__name__)
@@ -52,6 +52,7 @@ def devices_page():
     if len(devices) > threshold:  # Requirement 27: search and page the cards
         devices, pager = _card_page(devices, request.args)
     for device in devices:
+        device["unreadable"] = stored_secrets.unreadable(device, db_path)
         device["protected"] = (None if device["device_type"] in lockout.CLOUD_TYPES
                                else lockout.cached(device))
         if device["rename_state"] == "incomplete":
@@ -536,11 +537,17 @@ def edit_device(device_id):
         # A pfSense method change needs rules set up on the firewall, which only
         # /settings/switch-block-method does
         method = fields.pop("block_method", None) if kind == "pfsense" else None
+        entered = {}
         if kind in _CLOUD_INPUT_PREFIXES:
             prefix = _CLOUD_INPUT_PREFIXES[kind]
-            credentials = dm.merge_cloud_credentials(device_id, {
-                key: request.form.get(prefix + key, "")
-                for key in CLOUD_CREDENTIAL_KEYS[kind]})
+            keys = CLOUD_CREDENTIAL_KEYS[kind]
+            if kind == "aws_waf":
+                keys = (*keys, "ip_set_scope")
+            entered = {key: request.form.get(prefix + key, "") for key in keys}
+        elif kind in API_KEY_TYPES:
+            entered = {"api_key": request.form.get("api_key", "")}
+        if entered:
+            credentials = dm.merge_cloud_credentials(device_id, entered)
             if credentials:
                 fields["cloud_credentials"] = credentials
         updated = dm.update_device(device_id, **fields)
@@ -646,11 +653,14 @@ def test_device(device_id):
             return jsonify({"success": False, "message": f"Device {device_id} not found."}), 404
 
         device_type = device.get("device_type", "")
-        from services.push_orchestrator import CLIENT_REGISTRY
-        factory = CLIENT_REGISTRY.get(device_type)
+        from services.push_orchestrator import client_factory
+        factory = client_factory(device_type, db_path)
         if factory is None:
             return jsonify({"success": False, "message": f"No client registered for type '{device_type}'."}), 400
-        probe = factory(device).probe()
+        try:
+            probe = factory(device).probe()
+        except stored_secrets.SecretError as e:
+            return jsonify({"success": False, "message": str(e), "status": device["status"]})
         status = "online" if probe.reachable else "offline"
 
         # A manual check: it starts Recovery, or takes the device offline

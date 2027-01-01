@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 from clients.linux_client import LinuxClient
 from clients.pfsense_client import PfSenseClient
 from database import get_db
+from services import stored_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ class PushEngine:
         """
         device_id = device["id"]
         try:
+            device = stored_secrets.reveal(device, self.db_path)
             if device["device_type"] == "pfsense":
                 client = PfSenseClient(
                     host=device["hostname"],

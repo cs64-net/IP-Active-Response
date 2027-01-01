@@ -28,6 +28,13 @@ def entries(app):
         conn.execute("DELETE FROM audit_log")
 
 
+def sign_in(client):
+    """Log in, then drop the entry that the sign-in itself writes."""
+    login(client)
+    with get_db() as conn:
+        conn.execute("DELETE FROM audit_log WHERE event_type = 'auth'")
+
+
 def test_requires_login(client):
     response = client.get("/api/audit")
     assert response.status_code == 302
@@ -35,7 +42,7 @@ def test_requires_login(client):
 
 
 def test_page_shape_order_and_bounded_texts(client, entries):
-    login(client)
+    sign_in(client)
     data = client.get("/api/audit").get_json()
     assert (data["total"], data["page"], data["page_size"], data["pages"]) == (2, 1, 50, 1)
     newest = data["items"][0]
@@ -47,7 +54,7 @@ def test_page_shape_order_and_bounded_texts(client, entries):
 
 
 def test_paging_search_filter_and_sort(client, entries):
-    login(client)
+    sign_in(client)
 
     def types(query):
         return [i["event_type"] for i in client.get("/api/audit?" + query).get_json()["items"]]
@@ -65,14 +72,14 @@ def test_paging_search_filter_and_sort(client, entries):
     ("page=0", "0"), ("page_size=501", "501"), ("page=abc", "abc"), ("sort=id;drop", "id;drop"),
 ])
 def test_invalid_input_is_400_naming_the_value(client, query, value):
-    login(client)
+    sign_in(client)
     response = client.get("/api/audit?" + query)
     assert response.status_code == 400
     assert value in response.get_json()["message"]
 
 
 def test_operations_page_has_the_audit_tab(client, entries):
-    login(client)
+    sign_in(client)
     page = client.get("/operations").get_data(as_text=True)
     assert 'id="audit-list"' in page
     assert '["block", "unblock"]' in page

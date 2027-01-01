@@ -1,0 +1,71 @@
+{% extends "settings/_layout.html" %}
+
+{% block section %}
+<div class="card settings-card mb-4">
+    <div class="card-header">
+        <h5 class="mb-0"><i class="bi bi-person me-2"></i>Account</h5>
+    </div>
+    <div class="card-body">
+        <p class="small text-muted">Signed in as <strong>{{ session.get('user') }}</strong>.</p>
+        {% if session.get('auth') == 'local' %}
+        <h6 class="fw-semibold">Change password</h6>
+        <form method="post" id="account-password-form" style="max-width:24rem" novalidate>
+            <input type="text" class="d-none" autocomplete="username" value="{{ session.get('user') }}" readonly>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="account-current">Current password</label>
+                <input type="password" class="form-control" id="account-current" autocomplete="current-password" required>
+            </div>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="account-new">New password (at least 10 characters)</label>
+                <input type="password" class="form-control" id="account-new" autocomplete="new-password" minlength="10" required>
+            </div>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="account-confirm">Confirm new password</label>
+                <input type="password" class="form-control" id="account-confirm" autocomplete="new-password" minlength="10" required>
+            </div>
+            <div class="small mb-2" id="account-result" role="status"></div>
+            <button type="submit" class="btn btn-primary"><i class="bi bi-check-lg me-1"></i>Change Password</button>
+        </form>
+        {% else %}
+        <p class="mb-0">Your password is managed by your identity service.</p>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+{{ super() }}
+<script nonce="{{ csp_nonce() }}">
+(function() {
+    var form = document.getElementById('account-password-form');
+    if (!form) return;
+    var result = document.getElementById('account-result');
+    function show(message, ok) {
+        result.className = 'small mb-2 ' + (ok ? 'text-success' : 'text-danger');
+        result.textContent = message;
+    }
+    form.addEventListener('submit', function(event) {
+        event.preventDefault();
+        var current = document.getElementById('account-current').value;
+        var next = document.getElementById('account-new').value.trim();
+        if (!current) { show('Current password is required.'); return; }
+        if (next.length < 10) { show('New password must be at least 10 characters.'); return; }
+        if (next !== document.getElementById('account-confirm').value.trim()) { show('Passwords do not match.'); return; }
+        var button = form.querySelector('button[type="submit"]');
+        button.disabled = true;
+        fetch("{{ url_for('auth.change_password') }}", {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({current_password: current, new_password: next})
+        })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            show(data.message, data.success);
+            if (data.success) form.reset();
+        })
+        .catch(function() { show('Request failed.'); })
+        .then(function() { button.disabled = false; });
+    });
+})();
+</script>
+{% endblock %}
