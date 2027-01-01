@@ -2,7 +2,7 @@
 
 **Validates: Requirements 2.4, 6.1, 6.10, 24.4**
 
-Speed itself is measured by ``scripts/benchmark_engine.py``. No network access.
+No network access.
 """
 
 import json

@@ -1,4 +1,4 @@
-"""Edit Device dialog and password dialog defects (docs/UI_INVENTORY.md X-1 to X-3)."""
+"""Edit Device dialog and password dialog defects."""
 import json
 import os
 import re
