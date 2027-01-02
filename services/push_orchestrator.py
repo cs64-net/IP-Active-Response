@@ -4,6 +4,7 @@ Replaces the fire-and-forget PushEngine with a persistent queue-based approach
 that supports batching, per-device locking, controlled concurrency, and retries.
 """
 
+from clients import vendors
 from clients.errors import DeviceError
 from clients.net_security import apply_security
 import json
@@ -17,7 +18,7 @@ from typing import Dict, List
 from database import get_db, reuse_connections
 from services import (clock, connectivity, device_records, lockout, op_queue,
                       route_tagging, seed_cleanup, settings, object_rename,
-                      stored_secrets)
+                      stored_secrets, vendor_devices)
 from services.ip_validation import canonical_ip, ip_variants
 from services.redaction import reason, redact
 from services.rules_engine import _UNFINISHED, _write_audit_log
@@ -258,7 +259,7 @@ def _with_tls_setting(factory):
 
 
 # Registry mapping device_type strings to client factory functions.
-# To add a new vendor: create a client in clients/, add a factory here.
+# New vendors are modules in clients/vendors and are not listed here.
 CLIENT_REGISTRY = {
     "pfsense": _create_pfsense_client,
     "linux": _create_linux_client,
@@ -283,10 +284,14 @@ def client_factory(device_type: str, db_path):
     The factory raises ``stored_secrets.SecretError``, an ``auth`` DeviceError,
     if a credential cannot be decrypted. Returns None for an unknown type.
     """
-    if device_type not in CLIENT_REGISTRY:
+    if device_type in CLIENT_REGISTRY:
+        return lambda device: CLIENT_REGISTRY[device_type](
+            stored_secrets.reveal(device, db_path))
+    spec = vendors.get(device_type)
+    if spec is None:
         return None
-    return lambda device: CLIENT_REGISTRY[device_type](
-        stored_secrets.reveal(device, db_path))
+    return lambda device: vendor_devices.build_client(
+        spec, stored_secrets.reveal(device, db_path))
 
 
 # IPs per add_rules_bulk / remove_rules_bulk call for types with a lower limit
@@ -977,7 +982,8 @@ class PushOrchestrator:
         pending = list(dict.fromkeys(
             json.loads(op["ip_addresses"] if stored is None else stored)))
         chunks = list(op_queue.chunked(
-            pending, DEVICE_BATCH_SIZE.get(device_type, op_queue.CHUNK_SIZE)))
+            pending, DEVICE_BATCH_SIZE.get(device_type)
+            or op_queue.chunk_size(device_type)))
         ip_count = len(pending)
         succeeded, skipped, failed = set(), set(), set()
         clients = {}  # pfSense block method, or None -> client

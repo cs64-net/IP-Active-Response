@@ -17,6 +17,7 @@ the references are updated.
 import json
 import logging
 
+from clients import vendors
 from database import get_db
 from services import device_records, lockout, object_names
 from services.redaction import reason
@@ -38,6 +39,9 @@ def name_fields(device_type: str) -> tuple:
 
 def _uses_object(device: dict) -> bool:
     kind = device["device_type"]
+    spec = vendors.get(kind)
+    if spec:
+        return spec.supports_rename and spec.uses_object(device.get("block_method"))
     if kind == "pfsense":
         return device.get("block_method") == "floating_rule"
     if kind in _NULL_ROUTE_TYPES:

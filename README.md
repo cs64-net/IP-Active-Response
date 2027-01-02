@@ -56,6 +56,69 @@
 | Azure NSG | Alpha |
 | GCP Firewall | Alpha |
 | OCI NSG | Alpha |
+| Aruba AOS-CX | Alpha |
+| Aruba EdgeConnect | Alpha |
+| AWS Transit Gateway | Alpha |
+| AWS VPC Route Table | Alpha |
+| Cisco Catalyst SD-WAN | Alpha |
+| Cisco Meraki MX | Alpha |
+| Cisco Nexus | Alpha |
+| Cisco Secure Firewall Management Center | Alpha |
+| Cradlepoint | Alpha |
+| FortiManager | Alpha |
+| Juniper SSR (Mist) | Alpha |
+| MikroTik | Alpha |
+| Netskope | Alpha |
+| OPNsense | Alpha |
+| SonicWall | Alpha |
+| Sophos Firewall | Alpha |
+| VMware NSX | Alpha |
+| VyOS | Alpha |
+
+Alpha types added from vendor documentation have been tested against simulated devices only. Test one address on your own platform before you rely on them.
+
+Juniper Session Smart Router is supported only for routers managed by Juniper Mist. Routers managed by a Session Smart Conductor without Mist are not covered.
+
+## Setup notes for the Alpha platforms
+
+**Reference the object in a deny rule.** Where the application fills an object (address group, alias, list), that object blocks nothing until a deny rule or policy on the device uses it. The application does not create the rule. Route-based methods (blackhole or Null0 routes) need no rule.
+
+| Device | What to reference, and other setup |
+|---|---|
+| Aruba AOS-CX | The address object group in a deny rule, or use blackhole routes (AOS-CX 10.17 or later). "Save the running configuration" also saves other unsaved changes. |
+| Aruba EdgeConnect | Orchestrator 9.3 or later and an API key with write access. The address group in a deny rule, then push or apply that configuration from Orchestrator (see below). |
+| AWS Transit Gateway | Blackhole routes in the route table associated with the attachments to protect. The application also creates managed prefix lists tagged `ip-active-response` to record which routes are its own. |
+| AWS VPC Route Table | Create a sink network interface (below). |
+| Cisco Catalyst SD-WAN | The data prefix list, and the `-v6` list for IPv6, in a drop sequence of a data policy in the active centralized policy. |
+| Cisco Meraki MX | Every group named after yours with `_ipar_<number>` in a deny L3 firewall rule, including groups added later. Each holds 150 addresses. |
+| Cisco Nexus | The object group in a deny ACL rule with `addrgroup` (IPv6 is in the `_v6` group), or use Null0 routes with a route tag no other route has. |
+| Cisco Secure Firewall Management Center | The network group in a block rule of the access control policy. Use an API account of its own. Up to 1,000 entries. |
+| Cradlepoint | The IP identity in a deny rule of a zone firewall filter policy that a forwarding uses. Needs the four NetCloud API v2 keys. |
+| FortiManager | The address group and the `_V6` group in a deny policy of the package. |
+| Juniper SSR (Mist) | Routers managed by Juniper Mist, with an organization API token with write access. Name the custom application as the destination of a Block application policy in each WAN Edge template or hub profile. |
+| MikroTik | The address list as `src-address-list` in a drop rule, for IPv4 and IPv6, or use blackhole routes. RouterOS v7. |
+| Netskope | The destination profile in a Real-time Protection or Cloud Firewall block policy. |
+| OPNsense | The alias as the source of a block rule. |
+| SonicWall | The address group and the `_v6` group in a deny access rule. Turn on the SonicOS API with RFC-2617 Basic authentication. |
+| Sophos Firewall | The IP host group in a drop firewall rule. Turn on API access and allow this server's address. |
+| VMware NSX | The security group in a deny rule. |
+| VyOS | The network group in a drop rule, or use blackhole routes. Enable the HTTPS API with an API key; 1.5 also needs `service https api rest`. |
+
+**AWS VPC sink interface.** VPC route tables have no blackhole target, so the application routes blocked addresses to a network interface that is attached to nothing. Create it once per device entry, in the same VPC (for IPv6, in a subnet with an IPv6 CIDR block):
+
+```bash
+aws ec2 create-network-interface --subnet-id subnet-... \
+  --description "IP Active Response null route sink" \
+  --tag-specifications "ResourceType=network-interface,Tags=[{Key=ip-active-response,Value=sink}]"
+```
+
+Never attach it or use it for anything else. A route stops traffic leaving the associated subnets towards the address; packets from the address still arrive. Addresses inside the VPC's own CIDR blocks cannot be blocked, and a route table holds 500 routes by default.
+
+**Staged changes and deploy steps.** On Cisco Secure Firewall Management Center, FortiManager, Cisco Catalyst SD-WAN, Netskope and OPNsense, the deploy, install, activate or apply step can also put other people's pending changes in force. Automatic deployment is therefore off by default: the application saves the change, reports it as **staged**, and the address is not blocked until someone runs that step on the platform. An Admin can tick "Run ... automatically" on the device to have the application run it. SonicWall (commit) and VyOS (save) complete their step without an option.
+
+Aruba EdgeConnect and Juniper SSR (Mist) changes are **always** reported as staged, and the application does not reconcile them. It cannot push an EdgeConnect address group to appliances: push or apply it from Orchestrator and check an appliance. Mist updates routers itself, but its API does not confirm that a particular change has arrived, so check the router.
+
+TLS certificates are verified by default for the Alpha types. Untick "Verify device identity" for a device with a self-signed certificate.
 
 ## Install - Docker (Recommended) 
 

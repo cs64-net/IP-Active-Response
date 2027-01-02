@@ -696,15 +696,21 @@
     function deviceBadges(root, badges) {
         badges.forEach(function (item) {
             var name = item.friendly_name || item.hostname || item.device;
+            var vendor = (window.VENDOR_TYPES || {})[item.device_type];
+            var kind = vendor ? vendor.label + ', ' + vendor.stage : item.device_type;
             var tip = item.status === 'failed' && item.error_message
-                || (item.hostname || name) + (item.device_type ? ' (' + item.device_type + ')' : '');
+                || (item.hostname || name) + (kind ? ' (' + kind + ')' : '');
             // A skipped add has status success; nothing was sent to the device.
             var skipped = item.status === 'success' && item.skip_reason;
-            root.append(text('span', 'badge text-bg-' + (!skipped && BADGE_COLOURS[item.status] || 'secondary'),
-                name + ': ' + (skipped ? 'skipped' : item.status), {title: tip}));
+            // A staged change is not in force until the device's deploy step is run.
+            var staged = item.status === 'success' && String(item.note || '').indexOf('staged: ') === 0;
+            root.append(text('span', 'badge text-bg-' + (!skipped && !staged && BADGE_COLOURS[item.status] || 'secondary'),
+                name + ': ' + (skipped ? 'skipped' : staged ? 'staged' : item.status), {title: tip}));
             if (skipped) root.append(text('small', 'text-body-secondary', item.skip_reason));
             // A noted add has status success, so it counts as synced.
-            if (item.status === 'success' && item.note) {
+            if (staged) {
+                root.append(text('small', 'text-body-secondary', item.note));
+            } else if (item.status === 'success' && item.note) {
                 root.append(text('small', 'text-body-secondary', 'Already blocked by a manual route', {title: item.note}));
             }
         });

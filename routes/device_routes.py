@@ -1,5 +1,6 @@
 """Device management routes for adding, editing, removing, and testing devices."""
 
+from clients import vendors
 from clients.net_security import apply_security
 import json
 import logging
@@ -10,7 +11,8 @@ from auth import login_required
 from config import Config
 from database import get_db
 from services import (connectivity, lockout, manual_retry, object_names,
-                      object_rename, paging, pending_work, settings, stored_secrets)
+                      object_rename, paging, pending_work, settings, stored_secrets,
+                      vendor_devices)
 from services.device_manager import API_KEY_TYPES, DeviceManager, CLOUD_CREDENTIAL_KEYS
 from services.rules_engine import RulesEngine
 
@@ -53,8 +55,9 @@ def devices_page():
         devices, pager = _card_page(devices, request.args)
     for device in devices:
         device["unreadable"] = stored_secrets.unreadable(device, db_path)
-        device["protected"] = (None if device["device_type"] in lockout.CLOUD_TYPES
+        device["protected"] = (None if lockout.is_cloud(device["device_type"])
                                else lockout.cached(device))
+        device["vendor"] = vendor_devices.card(device)
         if device["rename_state"] == "incomplete":
             device["old_object_name"] = object_rename.describe(
                 device, device["previous_name"])
@@ -120,7 +123,11 @@ def add_device():
 
     try:
         device = None
-        if device_type == "pfsense":
+        spec = vendors.get(device_type)
+        if spec:
+            device = dm.add_vendor(spec, request.form)
+            msg = f"{spec.label} device {device['hostname']} added successfully."
+        elif device_type == "pfsense":
             hostname = request.form.get("hostname", "").strip()
             username = request.form.get("username", "").strip()
             password = request.form.get("password", "").strip()
@@ -311,7 +318,11 @@ def add_device_json():
     device_type = (data.get("device_type") or "").strip()
 
     try:
-        if device_type == "pfsense":
+        spec = vendors.get(device_type)
+        if spec:
+            device = dm.add_vendor(spec, data)
+            hostname = device["hostname"]
+        elif device_type == "pfsense":
             hostname = (data.get("hostname") or "").strip()
             username = (data.get("username") or "").strip()
             password = (data.get("password") or "").strip()
@@ -479,7 +490,7 @@ _CONNECTION_FIELDS = (
     "hostname", "ssh_port", "api_port", "cloud_region", "cloud_resource_id",
     "web_username", "web_password", "ssh_username", "ssh_password",
     "ssh_key_path", "ssh_key", "sudo_password", "enable_password",
-    "cloud_credentials", "connection_protocol",
+    "cloud_credentials", "connection_protocol", "vendor_settings",
 )
 
 
@@ -502,27 +513,34 @@ def edit_device(device_id):
     db_path = Config.DATABASE_PATH
     dm = DeviceManager(db_path=db_path)
 
+    with get_db(db_path) as conn:
+        row = conn.execute("SELECT * FROM managed_devices WHERE id = ?",
+                           (device_id,)).fetchone()
+    spec = vendors.get(row["device_type"]) if row else None
+    # A vendor type's fields come from its spec, not from the names read below
+    form = {} if spec else request.form
+
     fields = {}
     for key in ("hostname", "web_username", "web_password", "block_method",
                 "ssh_username", "ssh_password", "ssh_key_path", "friendly_name",
                 "ssh_key", "sudo_password", "enable_password", "group_name",
                 "cloud_region", "cloud_resource_id",
                 "connection_protocol", "ipv4_group_name", "ipv6_group_name"):
-        val = request.form.get(key, "").strip()
+        val = form.get(key, "").strip()
         if val:
             fields[key] = val
 
-    port_val = request.form.get("ssh_port", "").strip()
+    port_val = form.get("ssh_port", "").strip()
     if port_val:
         fields["ssh_port"] = int(port_val)
 
-    api_port_val = request.form.get("api_port", "").strip()
+    api_port_val = form.get("api_port", "").strip()
     if api_port_val:
         fields["api_port"] = int(api_port_val)
 
-    if request.form.get("verify_identity_present"):
-        fields["verify_identity"] = 1 if request.form.get("verify_identity") else 0
-        fields["ssh_legacy"] = 1 if request.form.get("ssh_legacy") else 0
+    if form.get("verify_identity_present"):
+        fields["verify_identity"] = 1 if form.get("verify_identity") else 0
+        fields["ssh_legacy"] = 1 if form.get("ssh_legacy") else 0
 
     # The Edit dialog saves by script before it switches the pfSense block method
     scripted = request.headers.get("X-Requested-With") == "fetch"
@@ -550,7 +568,10 @@ def edit_device(device_id):
             credentials = dm.merge_cloud_credentials(device_id, entered)
             if credentials:
                 fields["cloud_credentials"] = credentials
-        updated = dm.update_device(device_id, **fields)
+        if spec:
+            fields = vendor_devices.edit_fields(spec, dict(before), request.form, db_path)
+        # Nothing changed on a vendor form is not an error
+        updated = dict(before) if spec and not fields else dm.update_device(device_id, **fields)
         ok = True
         messages.append(("Device updated successfully.", "message"))
         if "rename_notice" in updated:
@@ -715,10 +736,19 @@ def validate_credentials():
     device_type = (data.get("device_type") or "").strip()
     hostname = (data.get("hostname") or "").strip()
 
-    if not hostname:
+    # A vendor type may have a default address, which its validation applies
+    if not hostname and not vendors.get(device_type):
         return jsonify({"success": False, "message": "Hostname is required."}), 400
 
     try:
+        spec = vendors.get(device_type)
+        if spec:
+            try:
+                ok, message = vendor_devices.probe(spec, data)
+            except ValueError as e:
+                return jsonify({"success": False, "message": str(e)}), 400
+            return jsonify({"success": ok, "message": message}), 200 if ok else 400
+
         if device_type == "pfsense":
             username = (data.get("username") or "").strip()
             password = (data.get("password") or "").strip()

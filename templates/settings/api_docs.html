@@ -44,6 +44,30 @@
            extend a honeypot token, which keeps its value, or regenerate it on the Honey Pot page. Both are marked when 7 days or less remain.</p>
     </div>
 </div>
+{% if vendor_specs() %}
+<div class="card settings-card mb-4">
+    <div class="card-header"><h5 class="mb-0">Alpha device types</h5></div>
+    <div class="card-body small">
+        <p>These types are tested against simulated devices built from the vendor documentation listed here.
+           Devices are added on the Devices page, not through the API.</p>
+        <div class="table-responsive">
+            <table class="table table-sm mb-0">
+                <thead><tr><th>Type</th><th>Interface</th><th>Block methods</th><th>Vendor documentation</th></tr></thead>
+                <tbody>
+                    {% for v in vendor_specs() %}
+                    <tr>
+                        <td>{{ v.label }} <span class="badge bg-warning text-dark">{{ v.stage }}</span><br><code>{{ v.device_type }}</code></td>
+                        <td>{{ v.api_name }}</td>
+                        <td>{% for m in v.block_methods %}{{ m.label }}{{ ', ' if not loop.last }}{% endfor %}</td>
+                        <td>{% for url in v.doc_sources %}<a class="d-block text-break" href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ url }}</a>{% endfor %}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endif %}
 <div class="card settings-card mb-4">
     <div class="card-header"><h5 class="mb-0">Endpoints</h5></div>
     <div class="list-group list-group-flush">

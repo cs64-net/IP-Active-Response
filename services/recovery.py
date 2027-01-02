@@ -175,7 +175,7 @@ def _force_attempt(conn, device, now, removals):
         ips = pending(conn, device["id"]) if removals or action == "add" else []
         if not ips:
             continue
-        size = op_queue.DEVICE_CHUNK_SIZES.get(device["device_type"], op_queue.CHUNK_SIZE)
+        size = op_queue.chunk_size(device["device_type"])
         op_queue.enqueue(conn, device["id"], action, ips[:size], _source(device),
                          str(uuid.uuid4()), force=True)
         # Counts as the attempt even if the call never reports a result

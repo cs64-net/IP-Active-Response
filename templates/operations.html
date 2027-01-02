@@ -233,12 +233,16 @@
                 {label: 'Device', key: 'device', sort: 'device'},
                 {label: 'IP', key: 'ip', sort: 'ip', className: 'ip-list'},
                 {label: 'Action', render: function(item) { return actionBadge(item.action); }},
-                {label: 'Result', render: function(item) { return item.skip_reason ? 'skipped' : item.category; }},
+                {label: 'Result', render: function(item) {
+                    if (String(item.note || '').indexOf('staged: ') === 0) return 'staged';
+                    return item.skip_reason ? 'skipped' : item.category;
+                }},
                 {label: 'Error', className: 'text-danger small text-break',
                  render: function(item) { return item.error_message || ''; }},
                 {label: 'Note', className: 'text-warning small', render: function(item) {
                     if (item.skip_reason) return 'Skipped: ' + item.skip_reason;
                     if (!item.note) return '';
+                    if (item.note.indexOf('staged: ') === 0) return item.note;
                     return (item.action === 'remove' ? 'Manual route left in place: '
                         : 'Already blocked by a manual route: ') + item.note;
                 }}

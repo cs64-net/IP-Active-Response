@@ -474,6 +474,18 @@
     var logoBase = {{ url_for('static', filename='vendor/logos/')|tojson }};
     var darkLogos = ['aws_waf', 'checkpoint'];
     function vendorLogo(type) {
+        var vendor = window.VENDOR_TYPES[type];
+        if (vendor) {
+            if (!vendor.logos.length) return icon(vendor.icon + ' text-muted');
+            var frame = node('div', 'vendor-logo');
+            vendor.logos.forEach(function(file, index) {
+                var picture = node('img', vendor.logos.length > 1 ? (index ? 'logo-dark' : 'logo-light') : '');
+                picture.src = logoBase + file;
+                picture.alt = '';
+                frame.append(picture);
+            });
+            return frame;
+        }
         // Only known types have a file
         if (!Object.prototype.hasOwnProperty.call(deviceTypeLabels, type)) return icon('bi-hdd text-muted');
         var box = node('div', 'vendor-logo');
@@ -504,7 +516,9 @@
             body.append(host);
         }
         body.append(node('div', 'small text-body-secondary',
-                        deviceTypeLabels[d.device_type] || capitalize(d.device_type)),
+                        window.VENDOR_TYPES[d.device_type]
+                            ? window.VENDOR_TYPES[d.device_type].label + ' (' + window.VENDOR_TYPES[d.device_type].stage + ')'
+                            : deviceTypeLabels[d.device_type] || capitalize(d.device_type)),
                     node('div', 'small text-body-secondary opacity-75 mb-2',
                         capitalize(d.block_method.replace(/_/g, ' '))),
                     node('span', 'badge rounded-pill ' + (d.status === 'online' ? 'bg-success'

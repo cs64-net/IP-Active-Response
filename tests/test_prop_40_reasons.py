@@ -64,6 +64,7 @@ def test_prop_40_failure_reasons_and_resolution(max_attempts, events):
         succeeded = set()  # keys whose latest call succeeded
         refused = {}     # device -> reason of its last refused login
         number = [0]
+        sent_now = set()  # keys the current dispatch has sent
 
         def watch(device_id):
             fake = fleet.device(device_id)
@@ -71,6 +72,7 @@ def test_prop_40_failure_reasons_and_resolution(max_attempts, events):
 
             def apply(action, sent):
                 keys = {ip: (device_id, action, ip) for ip in sent}
+                sent_now.update(keys.values())
                 try:
                     result = real(action, sent)
                 except DeviceError as error:
@@ -102,12 +104,15 @@ def test_prop_40_failure_reasons_and_resolution(max_attempts, events):
             rows = query(db, f"""SELECT action, COALESCE(pending_ips, ip_addresses) AS ips
                 FROM operation_queue WHERE device_id = ? AND {_UNFINISHED}""", (device_id,))
             refused.pop(device_id, None)
+            sent_now.clear()
             orchestrator.dispatch_batch(device_id)
             if device_id in refused:  # the rows after it fail with it, unsent
                 for row in rows:
                     for ip in IPS:
                         if f'"{ip}"' in row["ips"]:
-                            expected[device_id, row["action"], ip] = refused[device_id]
+                            key = (device_id, row["action"], ip)
+                            if key not in sent_now:  # a sent one has its own
+                                expected[key] = refused[device_id]
 
         def check(event):
             listed = {r["ip_address"] for r in query(

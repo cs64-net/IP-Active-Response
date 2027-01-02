@@ -9,6 +9,7 @@ import re
 import string
 from typing import NamedTuple, Optional
 
+from clients import vendors
 from database import get_db
 
 INITIAL_DEFAULT = "SOC_BLOCKLIST"
@@ -60,13 +61,22 @@ def _describe(rule: Rule) -> str:
     return text
 
 
+def rule_of(device_type: str) -> Optional[Rule]:
+    """The naming rule of a built-in or vendor device type, if it has one."""
+    spec = vendors.get(device_type)
+    if spec is None or spec.object_name is None:
+        return RULES.get(device_type)
+    name = spec.object_name
+    return Rule(spec.label, name.allowed, name.maximum, name.suffix, name.letter_first)
+
+
 def validate(device_type: str, name: str, *, suffixed: bool = True) -> Optional[str]:
     """Return why *name* is not a valid Object_Name, or None if it is.
 
     Pass ``suffixed=False`` for a name the client uses as it is, such as an
     explicit AWS WAF ``-ipv4`` IP set name.
     """
-    rule = RULES.get(device_type)
+    rule = rule_of(device_type)
     if rule is None:
         return None
     bad = list(dict.fromkeys(c for c in name if c not in rule.allowed))
@@ -100,7 +110,9 @@ def overlaps(device_type: str, first: str, second: str) -> bool:
     Both names would then share an object on the device, so removing the one
     would delete entries of the other.
     """
-    suffix = _DERIVED.get(device_type)
+    spec = vendors.get(device_type)
+    suffix = (spec.object_name.derived if spec and spec.object_name
+              else _DERIVED.get(device_type))
     return bool(suffix) and any(
         re.fullmatch(re.escape(base) + suffix, name)
         for base, name in ((first, second), (second, first)))
@@ -126,7 +138,13 @@ def resolve(db_path, device_type: str, name: str) -> str:
     name = (name or "").strip()
     if not name:
         with get_db(db_path) as conn:
-            return default_name(conn)
+            default = default_name(conn)
+        spec = vendors.get(device_type)
+        # The default name is only checked against the built-in types' rules
+        if spec and spec.object_name and validate(device_type, default):
+            name = spec.object_name.fallback
+        else:
+            return default
     error = validate(device_type, name)
     if error:
         raise ValueError(error)

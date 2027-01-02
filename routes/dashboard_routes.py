@@ -12,6 +12,7 @@ from services import access_policy, device_records, lockout, op_queue, paging, p
 from services.device_manager import DeviceManager
 from services.honeypot_manager import ALERT_VIEW, BLOCKED_VIEW, HoneypotManager
 from services.status_monitor import StatusMonitor
+from services.vendor_devices import STAGED_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,8 @@ def _counts(conn, ids):
             f"""SELECT ps.block_entry_id, {category_case()} AS category,
                   COUNT(*),
                   SUM(ps.status = 'success' AND IFNULL(ps.note, '') <> ''
-                      AND ps.note NOT LIKE '{lockout.NOTE_PREFIX}%')
+                      AND ps.note NOT LIKE '{lockout.NOTE_PREFIX}%'
+                      AND ps.note NOT LIKE '{STAGED_PREFIX}%')
                 FROM push_statuses ps
                 JOIN block_entries b ON b.id = ps.block_entry_id
                 JOIN managed_devices md ON md.id = ps.device_id
@@ -116,7 +118,8 @@ def _dashboard_data(db_path, query, push_filter=""):
         total_blocked = conn.execute("SELECT COUNT(*) FROM block_entries").fetchone()[0]
         synced = dict(conn.execute(
             "SELECT device_id, COUNT(*) FROM push_statuses"
-            " WHERE status = 'success' GROUP BY device_id").fetchall())
+            " WHERE status = 'success' AND IFNULL(note, '') NOT LIKE ?"
+            " GROUP BY device_id", (f"{STAGED_PREFIX}%",)).fetchall())
         pending = pending_work.pending_counts(conn)
         operations = operation_summary(conn)
         threshold = settings.read_setting(conn, "status_summary_threshold")

@@ -6,7 +6,7 @@ import sqlite3
 from typing import Dict, List, Optional
 
 from database import get_db
-from services import object_names, object_rename, stored_secrets
+from services import object_names, object_rename, stored_secrets, vendor_devices
 
 logger = logging.getLogger(__name__)
 
@@ -743,6 +743,18 @@ class DeviceManager:
             return dict(row)
 
 
+    def add_vendor(self, spec, data) -> Dict:
+        """Register a device of a vendor module type from its form input.
+
+        Raises:
+            ValueError: For invalid input or a device that is already registered.
+        """
+        columns = vendor_devices.columns(spec, data, self.db_path)
+        with get_db(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")  # two adds cannot both pass the check
+            vendor_devices.check_unique(conn, spec, columns)
+            return dict(self._insert(conn, **columns))
+
     def update_device(self, device_id: int, **kwargs) -> Dict:
         """Update device configuration fields.
 
@@ -766,7 +778,7 @@ class DeviceManager:
             "enable_password", "group_name", "api_port",
             "cloud_credentials", "cloud_region", "cloud_resource_id",
             "verify_identity", "ssh_legacy", "ipv4_group_name", "ipv6_group_name",
-            "connection_protocol",
+            "connection_protocol", "vendor_settings",
         }
         invalid = set(kwargs.keys()) - allowed
         if invalid:

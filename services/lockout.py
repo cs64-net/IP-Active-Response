@@ -14,6 +14,7 @@ import logging
 import socket
 from urllib.parse import urlsplit
 
+from clients import vendors
 from clients.errors import DeviceError
 from database import get_db
 from services import clock
@@ -31,6 +32,11 @@ CLOUD_TYPES = ("aws_waf", "azure_nsg", "gcp_firewall", "oci_nsg")
 CLIENT_READERS = ("linux",)
 # How the note of a skipped push status starts; the reason follows "skipped: "
 NOTE_PREFIX = "skipped: covers "
+
+
+def is_cloud(device_type: str) -> bool:
+    spec = vendors.get(device_type)
+    return spec.cloud if spec else device_type in CLOUD_TYPES
 
 
 def split(ips, protected):
@@ -222,7 +228,7 @@ def refresh(db_path, device: dict, factory):
     Returns:
         The ``DeviceError`` of a failed client read, else None. Never raises.
     """
-    if device["device_type"] in CLOUD_TYPES:
+    if is_cloud(device["device_type"]):
         return None
     previous = cached(device)
 
@@ -242,11 +248,15 @@ def refresh(db_path, device: dict, factory):
     if not reads:
         source = _records(SOURCE, _local_sources(r["address"] for r in management))
 
+    spec = vendors.get(device["device_type"])
+    wanted = [(SOURCE, "source_addresses"), (GATEWAY, "default_gateway")] if reads else []
+    if spec and spec.reads_gateway:
+        wanted = [(GATEWAY, "default_gateway")]
     failure = None
-    if reads and factory is not None:
+    if wanted and factory is not None:
         client = None
         # Read separately, so that one failed read does not hide the other (22.6)
-        for kind, name in ((SOURCE, "source_addresses"), (GATEWAY, "default_gateway")):
+        for kind, name in wanted:
             try:
                 client = client or factory(device)
                 reader = getattr(client, name, None)

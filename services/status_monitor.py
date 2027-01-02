@@ -5,6 +5,7 @@ check is due. Results are reported to ``services.connectivity``, which stores
 the status and schedules the next check.
 """
 
+from clients import vendors
 from clients.net_security import tls_verify
 import logging
 import socket
@@ -195,7 +196,13 @@ class StatusMonitor:
         https_mode = (device_type in ("fortinet", "palo_alto")
                       and device.get("connection_protocol") == "https")
 
-        if device_type in self.CLOUD_DEVICE_TYPES:
+        spec = vendors.get(device_type)
+        if spec and not spec.cloud:
+            host = f"[{hostname}]" if ":" in hostname and "[" not in hostname else hostname
+            port = f":{device.get('api_port') or spec.port}" if spec.port else ""
+            return self._answers(f"https://{host}{port}/", device, timeout)
+
+        if spec or device_type in self.CLOUD_DEVICE_TYPES:
             from services.push_orchestrator import client_factory
             try:
                 return client_factory(device_type, self.db_path)(device).probe().reachable

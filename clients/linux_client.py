@@ -15,7 +15,7 @@ import paramiko
 
 from clients.errors import DeviceError
 from clients.net_security import apply_host_key_policy
-from clients.ssh_errors import device_error, probe_session
+from clients.ssh_errors import bulk_error, device_error, probe_session
 from clients.base_client import ProbeResult
 from clients.null_routes import (
     ADD, CONFLICT, Route, RouteTable, classify_add, classify_remove, parse_destination,
@@ -518,7 +518,8 @@ class LinuxClient:
             e.failed = results["failed"] + e.failed
             raise
         except Exception as e:
-            raise device_error(e, f"Route {action} failed on {self.host}") from e
+            # Batches confirmed before the connection dropped are still done
+            raise bulk_error(e, f"Route {action} failed on {self.host}", results) from e
         finally:
             client.close()
 

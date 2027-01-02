@@ -1,5 +1,6 @@
 """Reconciliation engine for detecting and correcting drift between desired and actual device state."""
 
+from clients import vendors
 from clients.net_security import apply_security
 from clients.null_routes import RouteTable, parse_destination
 import json
@@ -102,6 +103,12 @@ class ReconciliationEngine:
             )
             apply_security(client, device)
             return client.get_alias_entries(client.alias_name)
+
+        elif getattr(vendors.get(device_type), "supports_reconcile", False):
+            from services.push_orchestrator import client_factory
+
+            # The entries the application manages; raises if the read is incomplete
+            return set(client_factory(device_type, self.db_path)(device).list_entries())
 
         else:
             raise UnsupportedState(
@@ -393,6 +400,14 @@ class ReconciliationEngine:
             row["ip_address"] for row in
             conn.execute("SELECT ip_address FROM block_entries")}
         drift = self.compute_drift(desired, actual)
+        spec = vendors.get(device["device_type"])
+        if spec and spec.deploy:
+            # A read can show a change that the deploy step never put in force, so
+            # it confirms nothing new: only the client's own call does
+            confirmed = {canonical_ip(row["ip"]) for row in conn.execute(
+                "SELECT ip FROM device_records WHERE device_id = ? AND confirmed = 1",
+                (device["id"],))}
+            drift["missing"] |= {ip for ip in desired if canonical_ip(ip) not in confirmed}
         self._adjust_records(conn, device, desired, drift)
         # Excluded IPs wait for a new block, unblock or manual retry
         excluded = {(row["action"], row["ip"]) for row in conn.execute(

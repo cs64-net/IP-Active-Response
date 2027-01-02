@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_vendor.html" as vendor_ui %}
 {% block title %}Devices — IP Active Response{% endblock %}
 
 {% block extra_head %}
@@ -198,7 +199,9 @@
         <div class="card-body">
             <!-- Device icon and name -->
             <div class="d-flex align-items-center mb-3">
-                {% if device.device_type in type_labels %}
+                {% if device.vendor %}
+                {{ vendor_ui.logo(device.vendor.spec, card=True) }}
+                {% elif device.device_type in type_labels %}
                 <div class="vendor-logo vendor-logo-card me-2">
                     {% if device.device_type in ('aws_waf', 'checkpoint') %}
                     <img src="{{ url_for('static', filename='vendor/logos/' ~ device.device_type ~ '.svg') }}" alt="" class="logo-light">
@@ -220,7 +223,8 @@
 
             <!-- Device type label and badges -->
             <div class="d-flex flex-wrap gap-2 mb-3">
-                <span class="badge bg-secondary bg-opacity-25 device-type-label">{{ type_labels.get(device.device_type, device.device_type) }}</span>
+                <span class="badge bg-secondary bg-opacity-25 device-type-label">{{ device.vendor.spec.label if device.vendor else type_labels.get(device.device_type, device.device_type) }}</span>
+                {% if device.vendor %}<span class="badge bg-warning text-dark">{{ device.vendor.spec.stage }}</span>{% endif %}
                 <span class="badge bg-info bg-opacity-25 device-block-method">{{ device.block_method or 'N/A' }}</span>
                 <span class="badge status-badge {{ status_map.get(device.status, 'bg-warning bg-opacity-25') }} device-status" data-status="{{ device.status }}">{{ device.status | capitalize }}</span>
             </div>
@@ -244,6 +248,13 @@
             <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>Network lists: <code>{{ device.group_name or 'SOC_BLOCKLIST' }}</code> (IPv4) and <code>{{ device.group_name or 'SOC_BLOCKLIST' }}_V6</code> (IPv6)</div>
             {% elif device.device_type == 'aws_waf' %}
             <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>IP sets: <code>{{ device.ipv4_group_name or (device.cloud_resource_id ~ '-ipv4') }}</code> (IPv4) and <code>{{ device.ipv6_group_name or (device.cloud_resource_id ~ '-ipv6') }}</code> (IPv6)</div>
+            {% endif %}
+
+            {% if device.vendor and device.vendor.uses_object %}
+            <div class="small text-body-secondary mb-2"><i class="bi bi-info-circle me-1"></i>{{ device.vendor.spec.object_name.what }}: <code>{{ device.group_name }}</code> — {{ device.vendor.spec.object_name.reference }}</div>
+            {% endif %}
+            {% if device.vendor and device.vendor.staged %}
+            <div class="small text-warning mb-2"><i class="bi bi-hourglass-split me-1"></i>Changes are staged. Run '{{ device.vendor.spec.deploy.label }}' on the device to put them in force, or turn on automatic deployment in Edit.</div>
             {% endif %}
 
             {% if device.unreadable %}
@@ -472,6 +483,22 @@
                             </div>
                         </div>
                     </div>
+                    {% if vendor_specs() %}
+                    <h6 class="text-center mt-4 mb-3 text-body-secondary">More platforms</h6>
+                    <div class="row g-3 justify-content-center">
+                        {% for spec in vendor_specs() %}
+                        <div class="col-4">
+                            <div class="card h-100 wizard-type-card" data-type="{{ spec.device_type }}" role="button" style="cursor:pointer;border:2px solid transparent;border-radius:1rem;transition:all 0.2s">
+                                <div class="card-body text-center py-3" style="background:rgba(127,127,127,0.06);border-radius:0.875rem">
+                                    {{ vendor_ui.logo(spec) }}
+                                    <h6 class="mt-2 mb-0 fw-semibold">{{ spec.label }} <span class="badge bg-warning text-dark ms-1" style="font-size:0.6rem;vertical-align:middle">{{ spec.stage }}</span></h6>
+                                    <small class="text-body-secondary">{{ spec.summary }}</small>
+                                </div>
+                            </div>
+                        </div>
+                        {% endfor %}
+                    </div>
+                    {% endif %}
                 </div>
 
                 <!-- Step 2: Device Details -->
@@ -908,6 +935,17 @@
                             </div>
                         </div>
                     </div>
+                    {% for spec in vendor_specs() %}
+                    <div class="vendor-fields" id="wiz-{{ spec.device_type }}-fields" style="display:none">
+                        {{ vendor_ui.inputs(spec, 'wiz-' ~ spec.device_type) }}
+                        {% if spec.tls_optional %}
+                        <div class="form-check mb-2">
+                            <input id="wiz-{{ spec.device_type }}-verify_identity" name="verify_identity" value="1" class="form-check-input" type="checkbox" checked>
+                            <label class="form-check-label small" for="wiz-{{ spec.device_type }}-verify_identity">Verify the TLS certificate. Turn off only for a self-signed device.</label>
+                        </div>
+                        {% endif %}
+                    </div>
+                    {% endfor %}
                 </div>
 
                 <!-- Step 3: Validate & Save -->
@@ -933,10 +971,11 @@
                             <label class="form-check-label" for="wiz-sync-blocklist">Sync existing blocklist to this device</label>
                         </div>
                     </div>
+                    <div id="wiz-staged-note" class="small text-warning" style="display:none"></div>
                     <div id="wiz-setup-result" class="mt-3"></div>
                 </div>
             </div>
-            <div class="form-check mx-3 mb-2">
+            <div class="form-check mx-3 mb-2" id="wiz-ssh-legacy-group">
                 <input class="form-check-input" type="checkbox" id="wiz-ssh-legacy">
                 <label class="form-check-label small" for="wiz-ssh-legacy">Old SSH device: allow SHA-1 (ssh-rsa and SHA-1 key exchange)</label>
             </div>
@@ -1234,6 +1273,16 @@
                             <input type="text" class="form-control" name="cloud_resource_id" value="{{ device.cloud_resource_id or '' }}">
                         </div>
                     </div>
+                    {% elif device.vendor %}
+                    <div class="mb-2"><span class="badge bg-secondary bg-opacity-25">{{ device.vendor.spec.label }}</span> <span class="badge bg-warning text-dark">{{ device.vendor.spec.stage }}</span></div>
+                    {{ vendor_ui.inputs(device.vendor.spec, 'edit-' ~ device.id, device) }}
+                    <input type="hidden" name="verify_identity_present" value="1">
+                    {% if device.vendor.spec.tls_optional %}
+                    <div class="form-check mb-3">
+                        <input class="form-check-input" type="checkbox" name="verify_identity" value="1" id="verify-tls-{{ device.id }}" {{ 'checked' if device.verify_identity }}>
+                        <label class="form-check-label small" for="verify-tls-{{ device.id }}">Verify the TLS certificate. Leave off only for a self-signed device.</label>
+                    </div>
+                    {% endif %}
                     {% else %}
                     <div class="mb-3">
                         <label class="form-label small fw-semibold">SSH Port</label>
@@ -1324,6 +1373,8 @@
                         Remove host objects from Check Point
                         {% elif device.device_type in ('aws_waf', 'azure_nsg', 'gcp_firewall', 'oci_nsg') %}
                         Remove cloud security rules from provider
+                        {% elif device.vendor %}
+                        Remove the blocked addresses from the device
                         {% else %}
                         Remove null routes from device
                         {% endif %}
@@ -1403,13 +1454,26 @@
                 var el = document.getElementById(id);
                 if (el) el.style.display = 'none';
             });
+            document.querySelectorAll('.vendor-fields').forEach(function(el) { el.style.display = 'none'; });
             var targetFields = document.getElementById('wiz-' + wizDeviceType + '-fields');
             if (targetFields) targetFields.style.display = '';
+            var vendor = window.VENDOR_TYPES[wizDeviceType];
+            var hostInput = document.getElementById('wiz-hostname');
+            var hostLabel = hostInput.parentNode.querySelector('label');
+            // Take back an address that was filled in for another type
+            if (hostInput.value === hostInput.getAttribute('data-filled')) hostInput.value = '';
+            hostInput.removeAttribute('data-filled');
+            if (vendor && vendor.default_host && !hostInput.value) {
+                hostInput.value = vendor.default_host;
+                hostInput.setAttribute('data-filled', vendor.default_host);
+            }
+            hostLabel.firstChild.textContent = ((vendor && vendor.host) || 'Hostname / IP') + ' ';
+            document.getElementById('wiz-ssh-legacy-group').style.display = vendor ? 'none' : '';
             // Hide hostname field for cloud device types
             var cloudTypes = ['aws_waf', 'azure_nsg', 'gcp_firewall', 'oci_nsg'];
             var hostnameGroup = document.getElementById('wiz-hostname-group');
             var friendlyInput = document.getElementById('wiz-friendly-name');
-            if (cloudTypes.indexOf(wizDeviceType) !== -1) {
+            if (cloudTypes.indexOf(wizDeviceType) !== -1 || (vendor && vendor.host === null)) {
                 hostnameGroup.style.display = 'none';
                 friendlyInput.placeholder = 'e.g. Dev VPC ' + wizDeviceType.replace(/_/g, ' ').toUpperCase();
             } else {
@@ -1422,12 +1486,21 @@
             // Validate step 2 fields
             var friendlyName = document.getElementById('wiz-friendly-name').value.trim();
             var hostname = document.getElementById('wiz-hostname').value.trim();
-            var isCloudType = ['aws_waf', 'azure_nsg', 'gcp_firewall', 'oci_nsg'].indexOf(wizDeviceType) !== -1;
+            var isCloudType = isHostless(wizDeviceType);
             if (!friendlyName || (!isCloudType && !hostname)) {
                 ui.toast(isCloudType ? 'Friendly Name is required.' : 'Friendly Name and Hostname are required.', {type: 'error'});
                 return;
             }
-            if (wizDeviceType === 'pfsense') {
+            if (window.VENDOR_TYPES[wizDeviceType]) {
+                var missing = window.VENDOR_TYPES[wizDeviceType].fields.filter(function(f) {
+                    return f.required && f.kind !== 'checkbox' &&
+                        !document.getElementById('wiz-' + wizDeviceType + '-' + f.key).value.trim();
+                });
+                if (missing.length) {
+                    ui.toast('Required: ' + missing.map(function(f) { return f.label; }).join(', '), {type: 'error'});
+                    return;
+                }
+            } else if (wizDeviceType === 'pfsense') {
                 if (!document.getElementById('wiz-pf-username').value.trim() || !document.getElementById('wiz-pf-password').value.trim()) {
                     ui.toast('Username and Password are required for pfSense.', {type: 'error'});
                     return;
@@ -1530,8 +1603,15 @@
         }
     });
 
+    // Types for which the user enters no host name
+    function isHostless(type) {
+        var vendor = window.VENDOR_TYPES[type];
+        return vendor ? vendor.host === null
+            : ['aws_waf', 'azure_nsg', 'gcp_firewall', 'oci_nsg'].indexOf(type) !== -1;
+    }
+
     function wizBuildPayload() {
-        var isCloudType = ['aws_waf', 'azure_nsg', 'gcp_firewall', 'oci_nsg'].indexOf(wizDeviceType) !== -1;
+        var isCloudType = isHostless(wizDeviceType);
         var hostname = isCloudType
             ? document.getElementById('wiz-friendly-name').value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
             : document.getElementById('wiz-hostname').value.trim();
@@ -1539,7 +1619,12 @@
             device_type: wizDeviceType,
             hostname: hostname
         };
-        if (wizDeviceType === 'pfsense') {
+        if (window.VENDOR_TYPES[wizDeviceType]) {
+            payload.friendly_name = document.getElementById('wiz-friendly-name').value.trim();
+            document.querySelectorAll('#wiz-' + wizDeviceType + '-fields [name]').forEach(function(input) {
+                payload[input.name] = input.type === 'checkbox' ? input.checked : input.value;
+            });
+        } else if (wizDeviceType === 'pfsense') {
             payload.username = document.getElementById('wiz-pf-username').value.trim();
             payload.password = document.getElementById('wiz-pf-password').value.trim();
         } else if (wizDeviceType === 'linux') {
@@ -1626,6 +1711,12 @@
 
         var payload = wizBuildPayload();
         payload.ssh_legacy = document.getElementById('wiz-ssh-legacy').checked;
+        var vendor = window.VENDOR_TYPES[wizDeviceType];
+        var stagedNote = document.getElementById('wiz-staged-note');
+        var staged = !!(vendor && vendor.deploy && !payload.auto_deploy);
+        stagedNote.style.display = staged ? '' : 'none';
+        stagedNote.textContent = staged
+            ? "Changes will be staged, not in force, until you run '" + vendor.deploy + "' on the device." : '';
 
         fetch("{{ url_for('devices.validate_credentials') }}", {
             method: 'POST',
@@ -1777,6 +1868,15 @@
                 var box = document.getElementById(id);
                 box.checked = box.defaultChecked;
             });
+            // Vendor type forms go back to the values they were rendered with
+            document.querySelectorAll('.vendor-fields [name]').forEach(function(input) {
+                if (input.type === 'checkbox') input.checked = input.defaultChecked;
+                else if (input.tagName === 'SELECT') {
+                    Array.prototype.forEach.call(input.options, function(o) { o.selected = o.defaultSelected; });
+                } else input.value = input.defaultValue;
+            });
+            document.getElementById('wiz-ssh-legacy-group').style.display = '';
+            document.getElementById('wiz-staged-note').style.display = 'none';
             // Clear form fields
             document.getElementById('wiz-friendly-name').value = '';
             document.getElementById('wiz-hostname').value = '';

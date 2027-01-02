@@ -13,6 +13,7 @@ from services import device_records, dismissal, lockout, manual_retry, op_queue,
 from services.ip_validation import canonical_ip, parse_network
 from services.push_orchestrator import PushOrchestrator, _entry_ids
 from services.rules_engine import RulesEngine
+from services.vendor_devices import STAGED_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -338,7 +339,7 @@ def _operation_totals(conn, operation_ids, ip_limit):
         sets[_live(row) if row["unfinished"] else "cancelled"] |= remaining
         if row["action"] == "remove" and row["ip_notes"]:
             noted.update(ip for ip, note in json.loads(row["ip_notes"]).items()
-                         if note and ip in done)
+                         if note and ip in done and not note.startswith(STAGED_PREFIX))
     for (operation_id, _, _), (sets, noted) in plain.items():
         for category, members in sets.items():
             totals[operation_id]["counts"][category] += len(members)
@@ -346,7 +347,7 @@ def _operation_totals(conn, operation_ids, ip_limit):
     for key, item in detailed.items():
         total = totals[key[0]]
         total["counts"][item["category"]] += 1
-        total["noted"] += bool(item["note"])
+        total["noted"] += bool(item["note"]) and not item["note"].startswith(STAGED_PREFIX)
         if item["skip_reason"]:
             total["skipped"].append(item["skip_reason"])
     return totals

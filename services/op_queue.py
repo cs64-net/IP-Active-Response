@@ -6,6 +6,7 @@ and the push statuses of adds are decided in one place.
 
 import json
 
+from clients import vendors
 from services import settings
 
 CHUNK_SIZE = 500
@@ -17,6 +18,13 @@ UNFINISHED = """(status IN ('pending', 'in_progress')
 
 # Device types whose capacity limits call for smaller rows
 DEVICE_CHUNK_SIZES = {"azure_nsg": 200, "gcp_firewall": 200, "oci_nsg": 50}
+
+def chunk_size(device_type) -> int:
+    """Addresses per queue row and client call for a device type."""
+    spec = vendors.get(device_type)
+    return ((spec.batch_size if spec else DEVICE_CHUNK_SIZES.get(device_type))
+            or CHUNK_SIZE)
+
 
 def chunked(seq, n=CHUNK_SIZE):
     """Yield consecutive slices of the sequence *seq*, each at most *n* long."""
@@ -56,7 +64,7 @@ def enqueue(conn, device_id, action, ips, source, operation_id, force=False):
            FROM managed_devices WHERE id = ?""", (device_id,)
     ).fetchone()
     waiting = bool(not force and device and (device[1] == "offline" or device[2]))
-    size = DEVICE_CHUNK_SIZES.get(device and device[0], CHUNK_SIZE)
+    size = chunk_size(device and device[0])
     max_attempts = settings.read_setting(conn, "max_retry_attempts")
 
     row_ids = []

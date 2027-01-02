@@ -4,6 +4,7 @@ import json
 import re
 from urllib.parse import quote, quote_plus, urlsplit
 
+from clients import vendors
 from services import vault
 
 MASK = "***"
@@ -52,7 +53,14 @@ def redact(text, device: dict, db_path=None) -> str:
     """Return *text* without the credentials of *device*."""
     text = str(text)
     secrets = [_plain(device, column, db_path) for column in _SECRET_COLUMNS]
-    secrets += _credential_values(_plain(device, "cloud_credentials", db_path), False)
+    stored = _plain(device, "cloud_credentials", db_path)
+    secrets += _credential_values(stored, False)
+    if stored and vendors.get(device.get("device_type")):
+        # A vendor module stores only secrets there, whatever their names
+        try:
+            secrets += json.loads(stored).values()
+        except (ValueError, AttributeError):
+            pass
     forms = set()
     for secret in secrets:
         # Very short values would mask ordinary words

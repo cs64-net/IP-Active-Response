@@ -1,0 +1,68 @@
+{# Markup shared by the dialogs of the vendor module device types (clients/vendors). #}
+
+{% macro logo(spec, large=False, card=False) %}
+{% set files = spec.logo_files() %}
+<div class="vendor-logo{{ ' vendor-logo-lg' if large }}{{ ' vendor-logo-card me-2' if card }}" title="{{ spec.label }}">
+    {% for file in files %}<img src="{{ url_for('static', filename='vendor/logos/' ~ file) }}" alt="" class="{{ ('logo-dark' if loop.index0 else 'logo-light') if files | length > 1 else 'logo' }}">{% else %}<i class="bi {{ spec.icon }} text-secondary" style="font-size:1.5rem"></i>{% endfor %}
+</div>
+{% endmacro %}
+
+{# The inputs of one type. The add wizard passes no device; the edit dialog passes one. #}
+{% macro inputs(spec, prefix, device=None) %}
+{% set editing = device is not none %}
+{% if spec.port is not none %}
+<div class="mb-3">
+    <label class="form-label small fw-semibold" for="{{ prefix }}-api_port">Port</label>
+    <input type="number" class="form-control" id="{{ prefix }}-api_port" name="api_port" min="1" max="65535"
+           value="{{ (device.api_port if editing else none) or spec.port }}">
+</div>
+{% endif %}
+{% if spec.block_methods | length > 1 %}
+<div class="mb-3">
+    <label class="form-label small fw-semibold" for="{{ prefix }}-block_method">Block Method</label>
+    <select class="form-select" id="{{ prefix }}-block_method" name="block_method">
+        {% for m in spec.block_methods %}
+        <option value="{{ m.value }}" {{ 'selected' if editing and device.block_method == m.value }}>{{ m.label }}</option>
+        {% endfor %}
+    </select>
+</div>
+{% endif %}
+{% if spec.object_name %}
+<div class="mb-3">
+    <label class="form-label small fw-semibold" for="{{ prefix }}-group_name">{{ spec.object_name.what | title }} Name</label>
+    <input type="text" class="form-control" id="{{ prefix }}-group_name" name="group_name"
+           value="{{ device.group_name or '' if editing else '' }}"
+           maxlength="{{ spec.object_name.maximum - spec.object_name.suffix | length }}"
+           placeholder="{{ '' if editing else 'Default object name' }}">
+</div>
+{% endif %}
+{% for f in spec.all_fields %}
+{% set id = prefix ~ '-' ~ f.key %}
+{% set value = device.vendor.settings.get(f.key) if editing and not f.secret else (none if f.secret else f.default) %}
+{% if f.kind == 'checkbox' %}
+<div class="form-check mb-3">
+    <input id="{{ id }}" name="{{ f.key }}" value="1" class="form-check-input" type="checkbox" {{ 'checked' if value }}>
+    <label class="form-check-label small" for="{{ id }}">{{ f.label }}</label>
+    {% if f.help %}<div class="form-text">{{ f.help }}</div>{% endif %}
+</div>
+{% else %}
+<div class="mb-3">
+    <label class="form-label small fw-semibold" for="{{ id }}">{{ f.label }}{% if f.required and not editing %} <span class="text-danger">*</span>{% endif %}</label>
+    {% if f.kind == 'select' %}
+    <select class="form-select" id="{{ id }}" name="{{ f.key }}">
+        {% for choice, name in f.choices %}<option value="{{ choice }}" {{ 'selected' if value == choice }}>{{ name }}</option>{% endfor %}
+    </select>
+    {% elif f.kind == 'textarea' %}
+    <textarea class="form-control font-monospace" id="{{ id }}" name="{{ f.key }}" rows="5" autocomplete="off"
+              placeholder="{{ 'Leave blank to keep current' if editing and f.secret else f.placeholder }}">{{ value or '' }}</textarea>
+    {% else %}
+    <input type="{{ f.kind }}" class="form-control" id="{{ id }}" name="{{ f.key }}" value="{{ '' if value is none else value }}"
+           {% if f.kind == 'password' %}autocomplete="new-password"{% endif %}
+           {% if f.minimum is not none %}min="{{ f.minimum }}"{% endif %} {% if f.maximum is not none %}max="{{ f.maximum }}"{% endif %}
+           placeholder="{{ 'Leave blank to keep current' if editing and f.secret else f.placeholder }}">
+    {% endif %}
+    {% if f.help %}<div class="form-text">{{ f.help }}</div>{% endif %}
+</div>
+{% endif %}
+{% endfor %}
+{% endmacro %}

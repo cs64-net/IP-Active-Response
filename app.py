@@ -14,10 +14,11 @@ import click
 from flask import Flask, flash, render_template
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from clients import vendors
 from config import Config
 from database import get_db, init_db
 from security import init_security
-from services import clock, settings
+from services import clock, settings, vendor_devices
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,9 @@ def create_app(config_class=Config):
     init_security(app)
     # base.html asks on each render, so that a change applies at once
     app.jinja_env.globals["animations_enabled"] = lambda: settings.animations_enabled(db_path)
+    # Vendor module device types, for templates and page scripts
+    app.jinja_env.globals["vendor_specs"] = vendors.all_specs
+    app.jinja_env.globals["vendor_types"] = vendor_devices.ui_types
 
     # Register blueprints
     from routes.auth_routes import auth_bp

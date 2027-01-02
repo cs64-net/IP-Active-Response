@@ -9,6 +9,7 @@ import base64
 import logging
 import sqlite3
 
+from clients import vendors
 from clients.errors import DeviceError
 from services import vault
 
@@ -61,6 +62,8 @@ def _used_columns(device: dict) -> tuple:
     if device_type in ("fortinet", "palo_alto"):
         https = device.get("connection_protocol") == "https"
         return ("cloud_credentials",) if https else ("ssh_password",)
+    if vendors.get(device_type):  # every secret field is kept in this one column
+        return ("cloud_credentials",)
     return _USED.get(device_type, tuple(DEVICE_LABELS))
 
 

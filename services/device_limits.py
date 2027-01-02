@@ -7,6 +7,8 @@ A device is a mapping with the ``managed_devices`` columns ``id``,
 ``hostname``, ``friendly_name``, ``device_type`` and ``block_method``.
 """
 
+from clients import vendors
+
 # device_type -> (label, limit). Types not listed have no known limit.
 _LIMITS = {
     "pfsense": ("pfSense floating rule", 5000),
@@ -27,6 +29,9 @@ def device_limit(device):
     if (device["device_type"] == "pfsense"
             and device["block_method"] != "floating_rule"):
         return None
+    spec = vendors.get(device["device_type"])
+    if spec:
+        return spec.limit_for(device["block_method"])
     entry = _LIMITS.get(device["device_type"])
     return entry[1] if entry else None
 
@@ -34,8 +39,14 @@ def device_limit(device):
 def configured_limits(devices):
     """List each device type among *devices* that has a limit, once (23.5)."""
     types = {d["device_type"] for d in devices if device_limit(d) is not None}
+    listed = dict(_LIMITS)
+    for spec in vendors.all_specs():
+        limits = [device_limit(d) for d in devices if d["device_type"] == spec.device_type]
+        limits = [limit for limit in limits if limit is not None]
+        if limits:
+            listed[spec.device_type] = (f"{spec.label} ({spec.stage})", min(limits))
     return [{"device_type": t, "label": label, "limit": limit}
-            for t, (label, limit) in _LIMITS.items() if t in types]
+            for t, (label, limit) in listed.items() if t in types]
 
 
 def devices_over(devices, total):

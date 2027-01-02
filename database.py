@@ -11,6 +11,7 @@ from contextlib import contextmanager
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from clients import vendors
 from config import Config
 from services import clock, lifetime, stored_secrets
 from services.ip_validation import parse_network
@@ -317,6 +318,8 @@ ENGINE_COLUMNS = (
     ("managed_devices", "protected_addresses", "TEXT DEFAULT ''"),
     # Marks that the pfSense names below have been set
     ("app_settings", "pfsense_names_kept", "INTEGER DEFAULT 1"),
+    # Non-secret JSON settings of the vendor module types (clients/vendors)
+    ("managed_devices", "vendor_settings", "TEXT DEFAULT ''"),
 )
 
 
@@ -670,6 +673,58 @@ def _widen_role_checks(conn):
                 conn.execute("DELETE FROM sqlite_sequence WHERE name = ?", (table,))
                 conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
                              (table, counter[0]))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
+def _widen_device_checks(conn):
+    """Let ``managed_devices`` hold the types and block methods of the vendor modules.
+
+    Values are only ever added to the CHECK constraints. The table is rebuilt from
+    its own definition, as in ``_widen_role_checks``, with its indexes.
+    """
+    specs = vendors.all_specs()
+    wanted = (("device_type", [s.device_type for s in specs]),
+              ("block_method", [m.value for s in specs for m in s.block_methods]))
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' "
+                       "AND name = 'managed_devices'").fetchone()[0]
+    wider = sql
+    for column, values in wanted:
+        match = re.search(rf"CHECK\s*\(\s*{column}\s+IN\s*\(([^)]*)\)", wider)
+        present = set(re.findall(r"'([^']*)'", match[1]))
+        missing = [v for v in dict.fromkeys(values) if v not in present]
+        if missing:  # registration limits the values to letters, digits and "_"
+            added = ", ".join(f"'{v}'" for v in missing)
+            wider = f"{wider[:match.start(1)]}{added}, {wider[match.start(1):]}"
+    if wider == sql:
+        return
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        # Dropping the table with foreign keys on would delete the rows that refer to it
+        if conn.execute("PRAGMA foreign_keys").fetchone()[0]:
+            raise RuntimeError("foreign keys could not be turned off")
+        conn.execute("BEGIN IMMEDIATE")
+        indexes = [row[0] for row in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'managed_devices' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL")]
+        counter = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'managed_devices'").fetchone()
+        conn.execute(re.sub(r'^CREATE TABLE\s+"?\w+"?', "CREATE TABLE managed_devices_new",
+                            wider, count=1))
+        conn.execute("INSERT INTO managed_devices_new SELECT * FROM managed_devices")
+        conn.execute("DROP TABLE managed_devices")
+        conn.execute("ALTER TABLE managed_devices_new RENAME TO managed_devices")
+        for statement in indexes:
+            conn.execute(statement)
+        if counter:  # a removed device's ID must not be given out again
+            conn.execute("DELETE FROM sqlite_sequence WHERE name = 'managed_devices'")
+            conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES "
+                         "('managed_devices', ?)", (counter[0],))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -1113,6 +1168,7 @@ def init_db(db_path=None):
         _migrate_engine_schema(conn)
 
         conn.commit()
+        _widen_device_checks(conn)
         if one_time_password:
             _announce_password(one_time_password)
         # Last, on the final schema, and before the application starts its workers

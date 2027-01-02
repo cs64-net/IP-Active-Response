@@ -28,6 +28,10 @@ class PfSenseError(Exception):
     pass
 
 
+class _SessionLost(PfSenseError):
+    """pfSense answered with its login page to a request of a logged-in session."""
+
+
 # Description that marks a null route as added by this application
 ROUTE_TAG = "SOC IP Blocker - blocked"
 NULL_GATEWAYS = ("Null4", "Null6")
@@ -508,6 +512,25 @@ class PfSenseClient:
         if self.session is None:
             self.login()
 
+    def _relogin_once(self, work):
+        """Run *work*, logging in again once if pfSense ends the session.
+
+        *work* must read the device before it changes anything, so that a second
+        run only does what is left. The one new login is never repeated: a
+        refused password raises, and so does a session that ends again.
+        """
+        try:
+            return work()
+        except _SessionLost as e:
+            logger.warning("%s; logging in again once", e)
+            self.session = None
+            self._start_session()
+            return work()
+
+    def _session_lost(self):
+        self.session = None
+        return _SessionLost(f"pfSense ended the session on {self.host}")
+
     def _refresh_csrf(self, html: str) -> None:
         """Update the CSRF token from a page response."""
         try:
@@ -676,9 +699,17 @@ class PfSenseClient:
                 results["failed"].append({"ip": ip, "error": "Not an IP address or range"})
 
         unapplied = []  # IPs whose result only holds once changes are applied
-        pending = False
+        pending = None  # changes already waited for "apply" before this call
+        changed = False
+        done = set()  # networks with a result
+        current = interrupted = None
 
         def report(network, outcome, note=None, error=None, needs_apply=False):
+            # Skipped after a lost session: this call's own request took effect
+            if (network == interrupted and outcome == "skipped"
+                    and (action == "remove" or note is None)):
+                outcome, needs_apply = "success", True
+            done.add(network)
             for ip in wanted[network]:
                 if outcome == "failed":
                     results["failed"].append({"ip": ip, "error": error})
@@ -689,15 +720,22 @@ class PfSenseClient:
                 if note is not None:
                     results.setdefault("notes", {})[ip] = note.text
 
-        try:
+        def run():
+            nonlocal pending, changed, current, interrupted
+            interrupted = current
             table, page = self._read_routes()
             # A change saved by an earlier, failed run may still wait for "apply"
-            pending, changed = page.pending, False
+            if pending is None:
+                pending = page.pending
             for network in wanted:
+                if network in done:
+                    continue
+                current = network
                 step = self._add_route if action == "add" else self._remove_route
                 changed |= step(network, table, report, pending)
                 table = self._latest_table
-            if changed or pending:
+            current = None
+            if changed or pending or unapplied:
                 try:
                     error = self._apply_route_changes()
                 except DeviceError as e:  # nothing unapplied is confirmed
@@ -709,6 +747,9 @@ class PfSenseClient:
                     for outcome in ("success", "skipped"):
                         results[outcome] = [i for i in results[outcome] if i not in unapplied]
                     results["failed"].extend({"ip": i, "error": error} for i in unapplied)
+
+        try:
+            self._relogin_once(run)
         except (requests.RequestException, PfSenseError) as e:
             failure = _device_error(e, f"Route {action} failed on {self.host}")
             # pfSense removes a deleted route at once; a saved add waits for "apply"
@@ -737,8 +778,7 @@ class PfSenseClient:
         resp.raise_for_status()
         self._refresh_csrf(resp.text)
         if "usernamefld" in resp.text and "passwordfld" in resp.text:
-            self.session = None
-            raise PfSenseError(f"Login failed for {self.host}: session was not accepted")
+            raise self._session_lost()
         table, page = _parse_routes_page(resp.text)
         self._latest_table = table
         return table, page
@@ -765,9 +805,7 @@ class PfSenseClient:
             changed = True
 
         edit_url = self._get_url("/system_routes_edit.php")
-        resp = self.session.get(edit_url, timeout=30)
-        resp.raise_for_status()
-        self._refresh_csrf(resp.text)
+        self._check_page(self.session.get(edit_url, timeout=30))
         destination = str(network)
         resp = self.session.post(edit_url, data={
             "__csrf_magic": self.csrf_token,
@@ -850,6 +888,8 @@ class PfSenseClient:
             if page.applied:
                 return None
             error = "pfSense reported a problem applying the route changes"
+        except _SessionLost:
+            raise
         except (requests.RequestException, PfSenseError) as e:
             failure = _device_error(e, f"Applying the route changes failed on {self.host}")
             if failure.kind != "rejected":
@@ -876,8 +916,7 @@ class PfSenseClient:
         resp.raise_for_status()
         self._refresh_csrf(resp.text)
         if "usernamefld" in resp.text and "passwordfld" in resp.text:
-            self.session = None
-            raise PfSenseError(f"Login failed for {self.host}: session was not accepted")
+            raise self._session_lost()
         return resp.text
 
     def _start_session(self) -> None:
@@ -950,6 +989,9 @@ class PfSenseClient:
             PfSenseError: If the alias cannot be read, saved or applied.
                 Nothing is written after a failed read.
         """
+        return self._relogin_once(lambda: self._ensure_alias_exists(alias_name, ips))
+
+    def _ensure_alias_exists(self, alias_name: str, ips: List[str]) -> bool:
         try:
             self._start_session()
             alias_id, _ = self._find_alias(alias_name)
@@ -976,6 +1018,12 @@ class PfSenseClient:
         Returns:
             Dict with 'success', 'skipped' and 'failed' ({ip, error}).
         """
+        sent = set()  # IPs a save was attempted for
+        return self._relogin_once(lambda: self._merge_alias_once(
+            alias_name, ip_addresses, action, must_exist, sent))
+
+    def _merge_alias_once(self, alias_name: str, ip_addresses: list, action: str,
+                          must_exist: bool, sent: set) -> dict:
         results = {"success": [], "failed": [], "skipped": []}
         wanted = {}  # network -> requested spellings
         for ip in ip_addresses:
@@ -1003,11 +1051,15 @@ class PfSenseClient:
                     ips[0] for network, ips in wanted.items() if network not in present]
             else:
                 merged = [e for e, _ in entries if _entry_key(e) not in wanted]
+            sent.update(results["success"])
             self._save_alias(alias_name, merged, alias_id,
                              {_entry_key(e): d for e, d in entries}, descr)
         # A change saved by an earlier, failed run may still wait for "apply"
         if results["success"] or pending:
             self._apply("/firewall_aliases.php")
+        # Saved before the session ended: this call made the change
+        results["success"] += [i for i in results["skipped"] if i in sent]
+        results["skipped"] = [i for i in results["skipped"] if i not in sent]
         return results
 
     def add_ip_to_alias(self, alias_name: str, ip_address: str) -> bool:
@@ -1047,7 +1099,7 @@ class PfSenseClient:
     def object_exists(self) -> bool:
         """True if the alias of this client's name is on the device."""
         self._start_session()
-        return self._find_alias(self.alias_name)[0] is not None
+        return self._relogin_once(lambda: self._find_alias(self.alias_name))[0] is not None
 
     def remove_object(self) -> None:
         """Delete the alias. pfSense refuses while something refers to it."""
@@ -1062,6 +1114,9 @@ class PfSenseClient:
             PfSenseError: If a rule cannot be read or saved, or still refers to *old*.
         """
         self._start_session()
+        self._relogin_once(lambda: self._repoint_floating_rules(old, new))
+
+    def _repoint_floating_rules(self, old: str, new: str) -> None:
         rules_path = "/firewall_rules.php?if=FloatingRules"
         html = self._get_page(rules_path)
         for _, rule_id in _own_rules(html, old):
@@ -1114,9 +1169,7 @@ class PfSenseClient:
         """
         # GET the rule edit page for a fresh CSRF token
         rule_url = self._get_url(path)
-        resp = self.session.get(rule_url, timeout=30)
-        resp.raise_for_status()
-        self._refresh_csrf(resp.text)
+        self._check_page(self.session.get(rule_url, timeout=30))
 
         # Merge CSRF token into the form data
         form_data = {"__csrf_magic": self.csrf_token}
@@ -1127,6 +1180,7 @@ class PfSenseClient:
             logger.error("pfSense returned %d for rule creation on %s. Body (first 500 chars): %s",
                          resp.status_code, self.host, resp.text[:500])
             resp.raise_for_status()
+        self._check_page(resp)
 
         # Check for pfSense input validation errors in the response.
         # On success, pfSense redirects to the rules list (302) or shows
@@ -1147,7 +1201,6 @@ class PfSenseClient:
             logger.error("pfSense rejected the rule: %s", err_detail)
             raise PfSenseError(f"pfSense rejected the rule: {err_detail}")
 
-        self._refresh_csrf(resp.text)
         logger.debug("Floating rule submitted successfully on %s", self.host)
 
     def create_floating_rule(self, alias_name: str) -> bool:
@@ -1169,6 +1222,9 @@ class PfSenseClient:
         Raises:
             PfSenseError: If the operation fails.
         """
+        return self._relogin_once(lambda: self._create_floating_rule(alias_name))
+
+    def _create_floating_rule(self, alias_name: str) -> bool:
         try:
             self._start_session()
 
@@ -1261,6 +1317,9 @@ class PfSenseClient:
         Raises:
             PfSenseError: If the operation fails.
         """
+        return self._relogin_once(lambda: self._remove_floating_rules(alias_name))
+
+    def _remove_floating_rules(self, alias_name: str) -> bool:
         try:
             self._start_session()
 
@@ -1275,6 +1334,8 @@ class PfSenseClient:
             rule_ids = [i for _, i in own]
 
             if not rule_ids:
+                if _page_flags(resp.text).pending:  # deleted earlier, not yet in effect
+                    self._apply(rules_path)
                 logger.info("No SOC IP Blocker floating rules found on %s", self.host)
                 return True
 
@@ -1294,8 +1355,7 @@ class PfSenseClient:
                     self._get_url("/firewall_rules.php"),
                     data=delete_data, timeout=30
                 )
-                resp.raise_for_status()
-                self._refresh_csrf(resp.text)
+                self._check_page(resp)
                 logger.debug("Deleted floating rule ID %s on %s", rule_id, self.host)
 
             # Apply changes
@@ -1331,10 +1391,15 @@ class PfSenseClient:
         Raises:
             PfSenseError: If the operation fails or alias not found.
         """
+        return self._relogin_once(lambda: self._remove_alias(alias_name))
+
+    def _remove_alias(self, alias_name: str) -> bool:
         try:
             self._start_session()
-            alias_id, _ = self._find_alias(alias_name)
+            alias_id, pending = self._find_alias(alias_name)
             if alias_id is None:
+                if pending:  # deleted earlier, not yet in effect
+                    self._apply("/firewall_aliases.php")
                 logger.info("Alias '%s' not found on %s, nothing to remove", alias_name, self.host)
                 return True
 
@@ -1385,10 +1450,14 @@ class PfSenseClient:
         """
         try:
             self._start_session()
-            alias_id, _ = self._find_alias(alias_name)
-            if alias_id is None:
-                raise PfSenseError(f"Alias '{alias_name}' not found on {self.host}")
-            entries, _ = self._read_alias(alias_name, alias_id)
+
+            def read():
+                alias_id, _ = self._find_alias(alias_name)
+                if alias_id is None:
+                    raise PfSenseError(f"Alias '{alias_name}' not found on {self.host}")
+                return self._read_alias(alias_name, alias_id)[0]
+
+            entries = self._relogin_once(read)
         except (requests.RequestException, DeviceError) as e:
             raise PfSenseError(
                 f"Failed to get alias entries for '{alias_name}' on {self.host}: {e}"
@@ -1404,7 +1473,7 @@ class PfSenseClient:
             PfSenseError: If the page cannot be read or parsed.
         """
         try:
-            table, _ = self._read_routes()
+            table, _ = self._relogin_once(self._read_routes)
         except requests.RequestException as e:
             raise PfSenseError(
                 f"Failed to get static routes from {self.host}: {e}"
@@ -1422,12 +1491,16 @@ class PfSenseClient:
         Raises:
             DeviceError: If either cannot be read completely.
         """
-        try:
+        def read():
             table, page = self._read_routes()
             alias_id, pending = self._find_alias(self.alias_name)
             entries = []
             if alias_id is not None:
                 entries, _ = self._read_alias(self.alias_name, alias_id)
+            return table, page, pending, entries
+
+        try:
+            table, page, pending, entries = self._relogin_once(read)
         except (requests.RequestException, PfSenseError) as e:
             raise _device_error(e, f"Reading blocks failed on {self.host}") from e
         return table, {entry for entry, _ in entries}, page.pending or pending
@@ -1445,7 +1518,7 @@ class PfSenseClient:
             PfSenseError: If the page cannot be read or parsed.
         """
         try:
-            table, _ = self._read_routes()
+            table, _ = self._relogin_once(self._read_routes)
         except requests.RequestException as e:
             raise PfSenseError(
                 f"Failed to get static routes from {self.host}: {e}"
