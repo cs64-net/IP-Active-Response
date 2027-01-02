@@ -22,6 +22,7 @@ from services import stored_secrets, vault
 from services import clock, lifetime, paging
 from services.blocklist_service import BlocklistService
 from services.rules_engine import RulesEngine, _write_audit_log
+from services.slack import notifier as slack_notifier
 from services.source_ownership import held_elsewhere
 
 logger = logging.getLogger(__name__)
@@ -599,13 +600,17 @@ class HoneypotManager:
             # Perform blocking outside the main transaction for new IPs
             if existing_block is None:
                 try:
-                    self.rules_engine.process_block(
+                    result = self.rules_engine.process_block(
                         [attacker_ip], added_by, note
                     )
                 except Exception:
                     logger.exception(
                         "Failed to push block for %s via RulesEngine", normalized_ip
                     )
+                else:
+                    if result and result.get("ips_added"):
+                        slack_notifier.honeypot_block(  # queues only; never waits
+                            self.db_path, normalized_ip, instance_name, service_name)
 
         if existing_block is None:
             _write_audit_log(

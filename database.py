@@ -198,6 +198,18 @@ CREATE TABLE IF NOT EXISTS sso_requests (
     test INTEGER NOT NULL DEFAULT 0,
     expires_at TIMESTAMP NOT NULL
 );
+-- Token columns hold vault ciphertext
+CREATE TABLE IF NOT EXISTS slack_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    bot_token TEXT NOT NULL DEFAULT '',
+    app_token TEXT NOT NULL DEFAULT '',
+    notify_channel TEXT NOT NULL DEFAULT '',
+    allowed_members TEXT NOT NULL DEFAULT '',
+    command_channel TEXT NOT NULL DEFAULT '',
+    notify INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,

@@ -5,6 +5,7 @@
     ('security', 'Security', 'bi-shield-lock'),
     ('users', 'Users', 'bi-people'),
     ('sso', 'Single sign-on', 'bi-person-badge'),
+    ('slack', 'Slack', 'bi-slack'),
     ('honeypot', 'Honeypot', 'bi-bug'),
     ('api', 'API', 'bi-key')] %}
 {% set title = 'Account' if section == 'account' else (sections | selectattr(0, 'equalto', section) | first)[1] %}

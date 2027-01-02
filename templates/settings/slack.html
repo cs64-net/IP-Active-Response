@@ -1,0 +1,86 @@
+{% extends "settings/_layout.html" %}
+{% block section %}
+<div class="card settings-card mb-4">
+    <div class="card-header d-flex flex-wrap gap-2 justify-content-between align-items-center">
+        <h5 class="mb-0"><i class="bi bi-slack me-2"></i>Slack integration</h5>
+        <span id="slack-status" class="badge {{ {'connected': 'bg-success', 'connecting': 'bg-warning text-dark', 'error': 'bg-danger'}.get(slack_state, 'bg-secondary') }}">{{ slack_state | capitalize }}</span>
+    </div>
+    <div class="card-body">
+        {% if slack_detail %}<p class="small text-warning" role="status">{{ slack_detail }}</p>{% endif %}
+        {% if slack.unreadable %}<div class="alert alert-danger" role="alert">A stored token cannot be decrypted. Enter both tokens again.</div>{% endif %}
+        <p class="small text-muted">Block, unblock and resynchronise from Slack, and get a message when a honeypot blocks an address. The application connects out to Slack (Socket Mode), so it needs no public address.</p>
+        <form method="POST" action="{{ url_for('slack.save') }}" style="max-width:40rem">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="form-check form-switch mb-3">
+                <input class="form-check-input" type="checkbox" role="switch" id="slack-enabled" name="enabled" value="1"{% if slack.enabled %} checked{% endif %}>
+                <label class="form-check-label" for="slack-enabled">Enable Slack</label>
+            </div>
+            {% for name, label, prefix, stored in [('bot_token', 'Bot token', 'xoxb-', slack.bot_token_set), ('app_token', 'App-level token', 'xapp-', slack.app_token_set)] %}
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="slack-{{ name }}">{{ label }}</label>
+                <input type="password" class="form-control" id="slack-{{ name }}" name="{{ name }}" autocomplete="new-password" maxlength="255"
+                       placeholder="{{ 'Stored. Leave blank to keep it' if stored else prefix ~ '...' }}">
+            </div>
+            {% endfor %}
+            {% if slack.bot_token_set or slack.app_token_set %}
+            <div class="form-check mb-3">
+                <input class="form-check-input" type="checkbox" id="slack-clear" name="clear_tokens" value="1">
+                <label class="form-check-label small" for="slack-clear">Remove the stored tokens</label>
+            </div>
+            {% endif %}
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="slack-members">Allowed member IDs</label>
+                <textarea class="form-control" id="slack-members" name="allowed_members" rows="3" placeholder="U0123456789" aria-describedby="slack-members-help">{{ slack.allowed_members }}</textarea>
+                <div class="form-text" id="slack-members-help">One per line. Only these people can run commands; empty means nobody. In Slack: profile, More, Copy member ID.</div>
+            </div>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="slack-command-channel">Restrict commands to channel ID (optional)</label>
+                <input type="text" class="form-control" id="slack-command-channel" name="command_channel" maxlength="21" value="{{ slack.command_channel }}" placeholder="C0123456789">
+            </div>
+            <div class="mb-3">
+                <label class="form-label small fw-semibold" for="slack-notify-channel">Notification channel ID</label>
+                <input type="text" class="form-control" id="slack-notify-channel" name="notify_channel" maxlength="21" value="{{ slack.notify_channel }}" placeholder="C0123456789">
+            </div>
+            <div class="form-check form-switch mb-3">
+                <input class="form-check-input" type="checkbox" role="switch" id="slack-notify" name="notify" value="1"{% if slack.notify %} checked{% endif %}>
+                <label class="form-check-label" for="slack-notify">Notify when a honeypot blocks a new address</label>
+            </div>
+            <button type="submit" class="btn btn-primary"><i class="bi bi-check-lg me-1"></i>Save Slack Settings</button>
+        </form>
+        <form method="POST" action="{{ url_for('slack.test_message') }}" class="mt-3">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-sm btn-outline-info">Send test message</button>
+            <span class="form-text ms-2">Uses the saved bot token and notification channel.</span>
+        </form>
+    </div>
+</div>
+<div class="card settings-card mb-4">
+    <div class="card-header"><h5 class="mb-0">Setup</h5></div>
+    <div class="card-body">
+        <ol class="small">
+            <li>Open <a href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">api.slack.com/apps</a>, choose <strong>Create New App</strong>, <strong>From a manifest</strong>, pick your workspace and paste the manifest below.</li>
+            <li>Under <strong>Basic Information</strong>, <strong>App-Level Tokens</strong>, generate a token with the <code>connections:write</code> scope. It starts with <code>xapp-</code>.</li>
+            <li>Under <strong>Install App</strong>, install it to the workspace and copy the <strong>Bot User OAuth Token</strong> (<code>xoxb-</code>).</li>
+            <li>Invite the app to the notification channel: <code>/invite @IP Active Response</code>. The channel ID is at the bottom of the channel's details.</li>
+            <li>Enter the values above, enable, save, then send a test message and run <code>/ipblock help</code>.</li>
+        </ol>
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <span class="small fw-semibold">App manifest (JSON)</span>
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="slack-manifest-copy">Copy</button>
+        </div>
+        <pre class="border rounded p-3 small mb-0" id="slack-manifest">{{ slack_manifest }}</pre>
+    </div>
+</div>
+{% endblock %}
+{% block extra_scripts %}
+{{ super() }}
+<script nonce="{{ csp_nonce() }}">
+document.getElementById('slack-manifest-copy').addEventListener('click', function() {
+    var button = this, manifest = document.getElementById('slack-manifest');
+    // The clipboard API exists only over HTTPS and on localhost; elsewhere select for Ctrl+C
+    function manual() { window.getSelection().selectAllChildren(manifest); }
+    if (!navigator.clipboard) { manual(); return; }
+    navigator.clipboard.writeText(manifest.textContent).then(function() { button.textContent = 'Copied'; }, manual);
+});
+</script>
+{% endblock %}

@@ -54,21 +54,25 @@ def clear() -> None:
         _windows.clear()
 
 
-def record(event_type: str, action: str, user: str = None, **details) -> None:
-    """Write one entry with the source address of the current request."""
+def record(event_type: str, action: str, user: str = None, source: str = None,
+           **details) -> None:
+    """Write one entry with the source address of the current request.
+
+    *source* names the origin of work done outside a request, such as Slack.
+    """
     _write_audit_log(Config.DATABASE_PATH, event_type, action[:MAX_TEXT], user=user,
-                     details={**details, "source": request.remote_addr})
+                     details={**details, "source": source or request.remote_addr})
 
 
 def failure(event_type: str, action: str, user: str = None, actor: str = None,
-            **details) -> None:
+            source: str = None, **details) -> None:
     """``record`` a failed or refused request, within the limits above.
 
     *user* is the account the entry names. *actor* is the caller's proven
     identity, or None for an anonymous request; a name that the caller merely
     typed must not be passed as *actor*, or it would get its own allowance.
     """
-    db_path, source = Config.DATABASE_PATH, request.remote_addr
+    db_path, source = Config.DATABASE_PATH, source or request.remote_addr
     with _lock:
         now = clock.now()
         own = _window((db_path, actor, source), now, db_path)
@@ -81,7 +85,7 @@ def failure(event_type: str, action: str, user: str = None, actor: str = None,
             own.written += 1
             if total:
                 total.written += 1
-            record(event_type, action, user, **details)
+            record(event_type, action, user, source=source, **details)
 
 
 def _window(key, now, db_path) -> _Window:

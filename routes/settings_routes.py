@@ -10,7 +10,7 @@ from flask import (Blueprint, abort, flash, jsonify, redirect, render_template, 
 from auth import login_required
 from config import Config
 from database import get_db
-from routes import sso_routes
+from routes import slack_routes, sso_routes
 from security import can, key_file_path
 from services import access_audit, access_policy, api_docs, lifetime, stored_secrets
 from services import device_records, lockout, object_names, object_rename
@@ -29,7 +29,7 @@ settings_bp = Blueprint("settings", __name__)
 
 
 
-SECTIONS = ("general", "engine", "security", "users", "sso", "honeypot", "api")
+SECTIONS = ("general", "engine", "security", "users", "sso", "slack", "honeypot", "api")
 
 
 def _section(name):
@@ -93,7 +93,8 @@ def section(section):
         logger.error("Error fetching app settings: %s", e)
         settings = {}
     settings.update(_engine_values(settings))
-    context = sso_routes.page_context() if section == "sso" else {}
+    pages = {"sso": sso_routes.page_context, "slack": slack_routes.page_context}
+    context = pages[section]() if section in pages else {}
 
     return render_template(f"settings/{section}.html", section=section, settings=settings,
                            engine_settings=SETTINGS, **context,

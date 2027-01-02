@@ -34,6 +34,7 @@
 - **External Threat Feeds** — Subscribe to community blocklists (Spamhaus DROP, Feodo Tracker, etc.) with automatic refresh
 - **DNS-Based Blocking** — Resolve malicious domains and block resolved IPs on devices that don't support native DNS filtering
 - **SIEM Forwarding** — Forward honeypot alerts to Elasticsearch or Syslog
+- **Slack (optional)** — Block, unblock and resynchronise with a slash command, and get a message when a honeypot blocks an address
 - **Reconciliation Engine** — Automatically detects and fixes drift between the blocklist and device state
 - **Operation Queue** — Reliable background processing with retry logic for all device operations
 - **Audit Logging** — Full audit trail of all blocking actions, feed updates, and configuration changes
@@ -170,6 +171,32 @@ python scripts/check_dependencies.py
 
 It exits non-zero and names the component on any known vulnerability, and also
 when OSV cannot be reached.
+
+## Slack integration (optional)
+
+Off by default. It uses Socket Mode: the application opens an outbound connection to Slack, so it needs no public address or request URL. The server must be able to reach `slack.com` and `*.slack.com` over HTTPS. It has been tested against a simulated Slack only.
+
+Setup (Admin, **Settings, Slack**):
+
+1. At [api.slack.com/apps](https://api.slack.com/apps) choose **Create New App**, **From a manifest**, and paste the manifest shown on the settings page. It adds the `/ipblock` command and the bot scopes `commands` and `chat:write`.
+2. Under **Basic Information**, **App-Level Tokens**, create a token with `connections:write` (`xapp-`).
+3. Install the app and copy the **Bot User OAuth Token** (`xoxb-`).
+4. Invite the app to the notification channel (`/invite @IP Active Response`).
+5. Enter both tokens, the channel ID and the member IDs allowed to run commands, enable, save, and send the test message.
+
+| Command | Effect |
+|---|---|
+| `/ipblock add <ip or CIDR> [more...] [note]` | Block addresses |
+| `/ipblock remove <ip or CIDR> [more...]` | Unblock addresses |
+| `/ipblock resync [device or all]` | Queue the blocklist for devices again (default: all) |
+| `/ipblock status [ip]` | Blocklist and device state |
+| `/ipblock help` | List the commands |
+
+- Only listed member IDs can run commands; an empty list means nobody. A command channel restriction is optional. Refused commands are written to the audit log.
+- Anyone listed has the blocking powers of a SOC Operator plus ReSync, without signing in to the application. Keep the list short and protect those Slack accounts.
+- Commands use the same address validation and protected ranges as the web interface. Replies are visible only to the sender, and changes are audited as `slack:<member ID>`.
+- Honeypot notifications are queued, so Slack being slow or unreachable does not delay a block. Repeats within 10 minutes are dropped, at most 10 messages are sent per minute and the rest are counted in one summary. Failed messages are logged and not retried.
+- Tokens are encrypted with the application secret key and never shown again. A refused app-level token stops connection attempts until the settings are saved again.
 
 ## Configuration
 

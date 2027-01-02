@@ -11,3 +11,4 @@ google-cloud-compute==1.59.0
 oci==2.195.1
 gunicorn==27.0.1
 authlib==1.10.0
+slack-sdk==3.53.0

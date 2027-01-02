@@ -28,7 +28,9 @@ def page(client, url):
 
 
 def test_the_requirement_names_every_section():
-    assert SECTIONS == ("general", "engine", "security", "users", "sso", "honeypot", "api")
+    assert SECTIONS == ("general", "engine", "security", "users", "sso",
+                        "slack",  # added by the slack-integration spec
+                        "honeypot", "api")
 
 
 def test_admin_gets_each_section_with_the_navigation(client):

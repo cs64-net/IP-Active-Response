@@ -122,6 +122,7 @@ def create_app(config_class=Config):
     from routes.geo_routes import geo_bp
     from routes.about_routes import about_bp
     from routes.sso_routes import sso_bp
+    from routes.slack_routes import slack_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(dashboard_bp)
@@ -136,6 +137,7 @@ def create_app(config_class=Config):
     app.register_blueprint(geo_bp)
     app.register_blueprint(about_bp)
     app.register_blueprint(sso_bp)
+    app.register_blueprint(slack_bp)
 
     # Global error handler for unhandled exceptions
     @app.errorhandler(500)
@@ -248,6 +250,13 @@ def create_app(config_class=Config):
     except Exception:
         logger.exception("Failed to initialize honeypot manager; app will continue without honeypot integration")
 
+    # Slack connects only while it is enabled in Settings
+    try:
+        from services.slack import worker as slack_worker
+        slack_worker.init(db_path).reload()
+    except Exception:
+        logger.exception("Failed to start the Slack integration; app will continue without it")
+
     # Register CLI commands
     @app.cli.command("build-offline-bundle")
     @click.option(
@@ -286,6 +295,8 @@ def create_app(config_class=Config):
 def _shutdown_all():
     """Stop all background services on application shutdown."""
     global _status_monitor, _queue_processor, _reconciliation_scheduler, _alert_forwarder
+    from services.slack import worker as slack_worker
+    slack_worker.shutdown()
     if _status_monitor is not None:
         _status_monitor.stop()
         _status_monitor = None
